@@ -24,7 +24,7 @@
    - 打开学习通网页版登录页：<https://passport2.chaoxing.com/login?newversion=true>
    - 电脑端用**手机学习通 App 扫码**最快；也支持手机号 + 密码或学校单位账号登录。
 3. **自行获取 `fidEnc` 并拼出入口链接**
-   - 在手机 **超星学习通 App** 中进入延边大学图书馆相关页面（如「座位预约」或「AI馆员」）→ 点击右上角 `...` / 分享 → **复制链接**，从中找到 `fidEnc=` 后面的 16 位字符串。
+   - 座位预约小程序本身不提供分享按钮；可通过电脑浏览器登录学习通网页版（`i.chaoxing.com`），打开校内/图书馆相关的超星应用页面（或按 `F12` 在 **网络（Network）** 请求中搜索 `fidEnc` / `deptIdEnc`），从中提取 16 位 `fidEnc` 字符串。
    - 将 `<你的fidEnc>` 替换进以下模板，复制到已登录超星网页版的浏览器地址栏打开（打开后建议立刻收藏书签；iPhone Safari 可点「分享 → 添加到主屏幕」）：
      ```text
      https://office.chaoxing.com/front/third/apps/seat/index?fidEnc=<你的fidEnc>#app
