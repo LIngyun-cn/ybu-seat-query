@@ -1,0 +1,8 @@
+cookie.txt
+.env
+probe_*.json
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+*.bak

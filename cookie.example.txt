@@ -1,0 +1,7 @@
+# 复制本文件为 cookie.txt，并将你的超星 Cookie 粘贴为单行（不要提交到 git，也不要发给别人）。
+# 获取步骤：
+# 1. 在 Chrome / Edge 打开并登录：https://office.chaoxing.com/front/third/apps/seat/index?fidEnc=98df8bfefd90a91e
+# 2. 按 F12 -> 网络（Network）-> Fetch/XHR，刷新页面
+# 3. 点击任意 office.chaoxing.com 请求 -> 标头（Headers）-> 请求标头（Request Headers）
+# 4. 复制 Cookie 的整行值（不含 "Cookie:" 前缀），粘贴到下方并保存为 cookie.txt
+# 也可以不建文件，改用环境变量 YBU_SEAT_COOKIE 传入。
