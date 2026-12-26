@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         延边大学图书馆 · 超级查座助手
 // @namespace    https://office.chaoxing.com/
-// @version      0.5.1
+// @version      0.5.2
 // @description  在超星学习通延边大学图书馆座位预约页面内加载全屏 Web 应用前端：全馆 11 张 1:1 矢量座位图点选（2,275 座）、总览热力、跨楼层查空座、30分钟时间轴、最长空闲榜、收藏与接口自检，零跨域、免复制 Cookie。
 // @author       LIngyun-cn
 // @license      MIT
@@ -18,9 +18,19 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.1';
+  const SCRIPT_VERSION = '0.5.2';
   const DEFAULT_DEPT_ID_ENC = '98df8bfefd90a91e';
   const APP_ENTRY_URL = `https://office.chaoxing.com/front/third/apps/seat/index?fidEnc=${DEFAULT_DEPT_ID_ENC}#app`;
+  const CHAOXING_LOGIN_BASE = 'https://passport2.chaoxing.com/login?newversion=true';
+
+  function buildChaoxingLoginUrl(targetUrl = APP_ENTRY_URL) {
+    const safeTarget = String(targetUrl || APP_ENTRY_URL).trim() || APP_ENTRY_URL;
+    return `${CHAOXING_LOGIN_BASE}&refer=${encodeURIComponent(safeTarget)}`;
+  }
+
+  function isAuthErrorMessage(msg) {
+    return /(登录|未登录|HTTP\s*401|HTTP\s*403|返回了\s*HTML|没有查到阅览室数据)/i.test(String(msg || ''));
+  }
   const WEEKDAY_PREFIXES = ['mon', 'tues', 'wed', 'thur', 'fri', 'sat', 'sun'];
   const FAVORITES_KEY = 'ybu_seat_helper_favorites_v1';
   const PREFS_KEY = 'ybu_seat_helper_prefs_v2';
@@ -1128,6 +1138,9 @@
   if (typeof window === 'undefined') {
     globalThis.__YBU_SEAT_TEST_HOOKS__ = {
       DEFAULT_DEPT_ID_ENC,
+      CHAOXING_LOGIN_BASE,
+      buildChaoxingLoginUrl,
+      isAuthErrorMessage,
       parseHHMM,
       formatHHMM,
       formatDuration,
@@ -1382,6 +1395,9 @@
       credentials: 'include',
       headers: { Accept: 'application/json, text/plain, */*' },
     });
+    if (res.redirected && /passport\d*\.chaoxing\.com/i.test(res.url || '')) {
+      throw new Error('尚未登录超星学习通或登录态已过期，请先登录网页版学习通后再刷新本页');
+    }
     if (res.status === 401 || res.status === 403) {
       throw new Error(`登录态已过期（HTTP ${res.status}），请刷新页面重新登录学习通`);
     }
@@ -1459,6 +1475,9 @@
       },
       body: body.toString(),
     });
+    if (res.redirected && /passport\d*\.chaoxing\.com/i.test(res.url || '')) {
+      throw new Error('尚未登录超星学习通或登录态已过期，请先登录网页版学习通后再刷新本页');
+    }
     if (res.status === 401 || res.status === 403) {
       throw new Error(`登录态已过期（HTTP ${res.status}），请刷新页面重新登录学习通`);
     }
@@ -2372,7 +2391,19 @@
       `);
     }
     if (state.lastError) {
-      parts.push(`<div class="banner err"><span>${escapeHtml(state.lastError)}</span></div>`);
+      if (isAuthErrorMessage(state.lastError)) {
+        parts.push(`
+          <div class="banner err">
+            <span>${escapeHtml(state.lastError)}（学习通网页版无显眼入口，登录后会自动跳回，或收藏直达链接再次打开）</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0;">
+              <a class="btn btn-primary btn-sm" href="${escapeHtml(buildChaoxingLoginUrl(window.location.href || APP_ENTRY_URL))}">去学习通登录 →</a>
+              <button class="btn btn-ghost btn-sm" id="switchToDemoOnErr">先看演示预览</button>
+            </div>
+          </div>
+        `);
+      } else {
+        parts.push(`<div class="banner err"><span>${escapeHtml(state.lastError)}</span></div>`);
+      }
     }
     if (!state.demoMode && state.lastWarnings.length > 0) {
       parts.push(
@@ -2387,6 +2418,8 @@
   function bindCommonNotices() {
     const btn = viewRoot.querySelector('#switchToLiveInline');
     if (btn) btn.addEventListener('click', () => setDemoMode(false));
+    const demoErrBtn = viewRoot.querySelector('#switchToDemoOnErr');
+    if (demoErrBtn) demoErrBtn.addEventListener('click', () => setDemoMode(true));
   }
 
   function openPlanLightbox(room) {
@@ -3231,6 +3264,10 @@
             <input type="checkbox" id="prefAutoOpen"${state.autoOpen ? ' checked' : ''} />
             <span>打开超星座位首页时，默认全屏进入超级查座（选座提交页永远不遮挡）</span>
           </label>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <a class="btn btn-ghost btn-sm" href="${escapeHtml(buildChaoxingLoginUrl(APP_ENTRY_URL))}" target="_blank" rel="noopener noreferrer">打开学习通网页登录（扫码 / 账密）</a>
+            <span class="meta">超星网页版主页找不到图书馆选座入口，换设备或登录过期时请先通过上方按钮登录，再打开下方直达链接（iPhone Safari 可添加到主屏幕）。</span>
+          </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span class="meta">iPhone Safari 添加主屏幕专用直达链接：</span>
             <code style="font-size:11px;padding:3px 7px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);word-break:break-all;">${escapeHtml(APP_ENTRY_URL)}</code>

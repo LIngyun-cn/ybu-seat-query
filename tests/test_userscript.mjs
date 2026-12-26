@@ -373,4 +373,18 @@ const sanitizedReserves = H.sanitizeForProbe(realReserves);
 assert.equal(sanitizedReserves.data.seatReserves[0].uid, '<redacted>');
 assert.equal(sanitizedReserves.data.seatReserves[0].seatNum, '233');
 
+// 13. 学习通网页版登录跳转链接与鉴权错误识别
+const defaultLoginUrl = H.buildChaoxingLoginUrl();
+assert.ok(defaultLoginUrl.startsWith('https://passport2.chaoxing.com/login?newversion=true&refer='));
+assert.equal(
+  new URL(defaultLoginUrl).searchParams.get('refer'),
+  'https://office.chaoxing.com/front/third/apps/seat/index?fidEnc=98df8bfefd90a91e#app'
+);
+const customTarget = 'https://office.chaoxing.com/front/third/apps/seat/select?id=4906';
+assert.equal(new URL(H.buildChaoxingLoginUrl(customTarget)).searchParams.get('refer'), customTarget);
+assert.equal(H.isAuthErrorMessage('登录态已过期（HTTP 401）'), true);
+assert.equal(H.isAuthErrorMessage('登录态可能已过期（返回了 HTML）'), true);
+assert.equal(H.isAuthErrorMessage('没有查到阅览室数据，请确认已登录或切到「演示预览」'), true);
+assert.equal(H.isAuthErrorMessage('接口请求失败（HTTP 500）'), false);
+
 console.log('ALL_USERSCRIPT_TESTS_OK');
