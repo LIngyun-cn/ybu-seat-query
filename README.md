@@ -1,6 +1,6 @@
 # 延边大学图书馆座位查询工具
 
-面向延边大学图书馆超星学习通原生座位预约系统（`office.chaoxing.com`，`deptIdEnc=98df8bfefd90a91e`）的**只读**查询工具，用来解决原页面查询效率低的问题：
+面向延边大学图书馆超星学习通原生座位预约系统（`office.chaoxing.com`）的**只读**查询工具，用来解决原页面查询效率低的问题：
 
 - **全馆/跨楼层按时段查全程空位**：选好开始/结束时间，一次性扫完匹配的阅览室，列出全程空闲座位并按覆盖的连续空闲时长排序。
 - **最长连续空闲榜**：找出当天（或从某时刻起）连续空闲最久的座位。
@@ -12,7 +12,8 @@
 ## 推荐方式：全屏 Web 应用前端（油猴脚本 v0.5.2，免复制 Cookie、免命令行）
 
 > **重要提示（为什么不能直接在网页版学习通里找入口？）**  
-> 延边大学图书馆座位预约主要藏在**超星学习通 App 小程序**里，电脑/手机浏览器的 `i.chaoxing.com` 主页通常**找不到显眼入口**，直接访问选座页又容易因为未登录而报错或白屏。请务必按下方「装脚本 → 先登学习通网页版 → 再打开直达链接」的顺序使用。
+> 延边大学图书馆座位预约主要藏在**超星学习通 App 小程序**里，电脑/手机浏览器的 `i.chaoxing.com` 主页通常**找不到显眼入口**，直接访问选座页又容易因为未登录而报错或白屏。请务必按下方「装脚本 → 先登学习通网页版 → 自行获取 `fidEnc` 拼出入口链接」的顺序使用。  
+> 为保护入口，本 README 不再公开可点击的一键直达链接与 `fidEnc` 明文，请按第 3 步自行提取并拼接使用。
 
 直接使用 [ybu-seat-helper.user.js](ybu-seat-helper.user.js)，在已登录的超星座位页里直接渲染为**全屏独立前端**（零跨域、零后端、自动适配电脑与 iPhone Safari，支持深/浅色切换、随时可「切回原版」）：
 
@@ -22,10 +23,12 @@
 2. **先登录超星学习通网页版**
    - 打开学习通网页版登录页：<https://passport2.chaoxing.com/login?newversion=true>
    - 电脑端用**手机学习通 App 扫码**最快；也支持手机号 + 密码或学校单位账号登录。
-3. **再打开延大图书馆原生选座直达链接（并立刻收藏 / 添加到主屏幕）**
-   - **直达链接**：<https://office.chaoxing.com/front/third/apps/seat/index?fidEnc=98df8bfefd90a91e#app>
-   - **一步登录并自动跳回链接**：<https://passport2.chaoxing.com/login?newversion=true&refer=https%3A%2F%2Foffice.chaoxing.com%2Ffront%2Fthird%2Fapps%2Fseat%2Findex%3FfidEnc%3D98df8bfefd90a91e%23app>
-   - iPhone Safari 可在打开直达页后点「分享 → 添加到主屏幕」，以后直接从桌面打开。
+3. **自行获取 `fidEnc` 并拼出入口链接**
+   - 在手机 **超星学习通 App** 中进入延边大学图书馆相关页面（如「座位预约」或「AI馆员」）→ 点击右上角 `...` / 分享 → **复制链接**，从中找到 `fidEnc=` 后面的 16 位字符串。
+   - 将 `<你的fidEnc>` 替换进以下模板，复制到已登录超星网页版的浏览器地址栏打开（打开后建议立刻收藏书签；iPhone Safari 可点「分享 → 添加到主屏幕」）：
+     ```text
+     https://office.chaoxing.com/front/third/apps/seat/index?fidEnc=<你的fidEnc>#app
+     ```
 
 ### 常见打不开 / 登录排查
 - **提示未登录 / 登录态过期 / 白屏**：直接点击页面报错条里的 **「去学习通登录 →」**，或重新打开上方 `passport2.chaoxing.com` 登录后再刷新直达页。
@@ -75,7 +78,7 @@ python seat_query.py seat --demo --room-id 4906 --seats 001,005,012
 ## 2. 配置本地 Cookie（连接真实数据）
 
 1. 将 `cookie.example.txt` 复制为 `cookie.txt`（已加入 `.gitignore`，不会提交）。
-2. 先在 Chrome / Edge 登录超星网页版（<https://passport2.chaoxing.com/login?newversion=true>，`i.chaoxing.com` 主页通常找不到座位入口），再打开直达链接：`https://office.chaoxing.com/front/third/apps/seat/index?fidEnc=98df8bfefd90a91e`
+2. 先在 Chrome / Edge 登录超星网页版（<https://passport2.chaoxing.com/login?newversion=true>，`i.chaoxing.com` 主页通常找不到座位入口），再按上方第 3 步打开入口页：`https://office.chaoxing.com/front/third/apps/seat/index?fidEnc=<你的fidEnc>`
 3. 按 `F12` → **网络（Network）** → **Fetch/XHR** → 刷新页面 → 点击任意 `office.chaoxing.com` 请求 → **标头（Headers）** → **请求标头（Request Headers）** → 复制 `Cookie` 整行值，粘贴进 `cookie.txt`。
 4. 也可以不写文件，改用环境变量 `YBU_SEAT_COOKIE` 传入。
 
