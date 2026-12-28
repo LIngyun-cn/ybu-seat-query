@@ -292,6 +292,27 @@ def parse_used_times_payload(
     return occupied, warnings
 
 
+def parse_disabled_seats_from_room_info(
+    raw_payload: dict[str, Any],
+    seat_pad_width: int = 3,
+) -> list[str]:
+    """从 /data/apps/seat/room/info 响应的 seatAttributes 中提取不可预约座位（isReserve == 0）。"""
+    data = raw_payload.get("data") if isinstance(raw_payload, dict) else None
+    attrs = data.get("seatAttributes") if isinstance(data, dict) else None
+    if not isinstance(attrs, list):
+        return []
+    disabled: set[str] = set()
+    for entry in attrs:
+        if not isinstance(entry, dict):
+            continue
+        is_reserve = entry.get("isReserve")
+        if is_reserve is False or is_reserve == 0 or str(is_reserve).strip() == "0":
+            seat_num = _normalize_seat_num(entry.get("seatNum"), width=seat_pad_width)
+            if seat_num is not None:
+                disabled.add(seat_num)
+    return sorted(disabled)
+
+
 def sanitize_for_probe(obj: Any, _parent_key: str = "") -> Any:
     """递归脱敏 JSON 对象：隐藏潜在隐私/鉴权字段，保留房间/座位/时间字段，截断长列表。"""
     if isinstance(obj, dict):
@@ -438,6 +459,12 @@ class ChaoxingSeatClient:
     def fetch_config(self) -> dict[str, Any]:
         return self._get_json("/data/apps/seat/config", {"fidEnc": self.dept_id_enc})
 
+    def fetch_room_info_raw(self, room_id: int, day: str) -> dict[str, Any]:
+        return self._get_json(
+            "/data/apps/seat/room/info",
+            {"id": room_id, "day": day},
+        )
+
     def fetch_room_used_times_raw(self, room_id: int, day: str) -> dict[str, Any]:
         return self._get_json(
             "/data/apps/seat/getusedtimes",
@@ -506,6 +533,14 @@ class ChaoxingSeatClient:
             time.sleep(0.08)
             raw = self.fetch_room_full_day_raw(room, day)
             parsed, room_warnings = parse_used_times_payload(raw, seat_pad_width=room.seat_pad_width)
+            try:
+                info_raw = self.fetch_room_info_raw(room.id, day)
+                for seat_num in parse_disabled_seats_from_room_info(
+                    info_raw, seat_pad_width=room.seat_pad_width
+                ):
+                    parsed[seat_num] = [TimeInterval(room.open_start, room.open_end)]
+            except Exception:
+                pass
             prefixed = [f"[{room.id} {room.full_name}] {w}" for w in room_warnings]
             return room.id, parsed, prefixed
 

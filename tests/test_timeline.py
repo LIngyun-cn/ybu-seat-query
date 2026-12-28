@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ybu_seat.client import (
     DEFAULT_DEPT_ID_ENC,
+    parse_disabled_seats_from_room_info,
     parse_room_item,
     parse_used_times_payload,
     sanitize_for_probe,
@@ -245,6 +246,20 @@ class TestClientParsing(unittest.TestCase):
         self.assertEqual(first["token"], "<redacted>")
         self.assertEqual(len(cleaned["data"]), 4)
         self.assertIn("truncated", cleaned["data"][3])
+
+    def test_parse_disabled_seats_from_room_info(self) -> None:
+        raw = {
+            "success": True,
+            "data": {
+                "seatAttributes": [
+                    {"id": 718874, "roomId": 4906, "seatNum": "217", "isReserve": 0},
+                    {"id": 718875, "roomId": 4906, "seatNum": "218", "isReserve": 0},
+                    {"id": 718876, "roomId": 4906, "seatNum": "001", "isReserve": 1},
+                    {"id": 718877, "roomId": 4906, "seatNum": "219", "isReserve": "0"},
+                ]
+            },
+        }
+        self.assertEqual(parse_disabled_seats_from_room_info(raw), ["217", "218", "219"])
 
 
 if __name__ == "__main__":

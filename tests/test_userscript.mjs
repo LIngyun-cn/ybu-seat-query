@@ -427,6 +427,56 @@ assert.equal(restored.occupancyByRoom['4906'].occupied['001'][0].endMin, 720);
 assert.equal(H.deserializeScanCache(cacheStr, '98df8bfefd90a91e', '2026-12-29'), null);
 assert.equal(H.deserializeScanCache(cacheStr, 'other_fid', '2026-12-28'), null);
 assert.equal(H.deserializeScanCache('{not-json', '98df8bfefd90a91e', '2026-12-28'), null);
+// 旧版 version: 1 缓存应自动失效
+const v1LegacyCache = JSON.stringify({
+  version: 1,
+  deptIdEnc: '98df8bfefd90a91e',
+  day: '2026-12-28',
+  savedAt: 1798442400000,
+  rawRoomItems: rawSampleRooms,
+  occupancyByRoom: sampleOcc,
+});
+assert.equal(H.deserializeScanCache(v1LegacyCache, '98df8bfefd90a91e', '2026-12-28'), null);
+
+// 16. room/info seatAttributes 不可预约座位过滤（isReserve: 0）
+const disabledList = toHostArray(
+  H.parseDisabledSeatsFromRoomInfo({
+    data: {
+      seatAttributes: [
+        { roomId: 4906, seatNum: '217', isReserve: 0 },
+        { roomId: 4906, seatNum: '218', isReserve: 0 },
+        { roomId: 4906, seatNum: '219', isReserve: '0' },
+        { roomId: 4906, seatNum: '001', isReserve: 1 },
+      ],
+    },
+  })
+);
+assert.deepEqual(disabledList, ['217', '218', '219']);
+
+const testRoom = restored.rooms[0];
+const availsWithDisabled = H.buildRoomAvailability(testRoom, {}, null, ['217', '218']);
+const seat217 = availsWithDisabled.find((s) => s.seatNum === '217');
+assert.equal(seat217.disabled, true);
+assert.equal(seat217.free.length, 0);
+assert.equal(seat217.longestFree, null);
+assert.equal(H.classifySeatStatus(seat217, qs, qe), 'disabled');
+const sumWithDisabled = H.buildRoomSummary(testRoom, availsWithDisabled, qs, qe);
+assert.equal(sumWithDisabled.totalSeats, 256);
+assert.equal(sumWithDisabled.disabledCount, 2);
+assert.equal(sumWithDisabled.bookableSeats, 254);
+assert.equal(sumWithDisabled.freeCount, 254);
+assert.equal(sumWithDisabled.freeRate, 100);
+
+// 缓存应保留 disabledSeats
+const cacheWithDisabled = H.serializeScanCache(
+  '98df8bfefd90a91e',
+  '2026-12-28',
+  rawSampleRooms,
+  { 4906: { occupied: {}, disabledSeats: ['217', '218'], warnings: [] } },
+  1798442400000
+);
+const restoredDisabled = H.deserializeScanCache(cacheWithDisabled, '98df8bfefd90a91e', '2026-12-28');
+assert.deepEqual(toHostArray(restoredDisabled.occupancyByRoom['4906'].disabledSeats), ['217', '218']);
 
 const diffRes = H.diffOccupiedSeatSets(
   { '001': [{ startMin: 480, endMin: 720 }], '002': [{ startMin: 540, endMin: 780 }] },

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         延边大学图书馆 · 超级查座助手
 // @namespace    https://office.chaoxing.com/
-// @version      0.5.6
+// @version      0.6.0
 // @description  在超星学习通延边大学图书馆座位预约页面内加载全屏 Web 应用前端：全馆 11 张 1:1 矢量座位图点选（2,275 座）、总览热力、跨楼层查空座、30分钟时间轴、最长空闲榜、收藏与接口自检，零跨域、免复制 Cookie。
 // @author       LIngyun-cn
 // @license      MIT
@@ -18,7 +18,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.6';
+  const SCRIPT_VERSION = '0.6.0';
   const DEFAULT_DEPT_ID_ENC = '98df8bfefd90a91e';
   const APP_ENTRY_URL = `https://office.chaoxing.com/front/third/apps/seat/index?fidEnc=${DEFAULT_DEPT_ID_ENC}#app`;
   const CHAOXING_LOGIN_BASE = 'https://passport2.chaoxing.com/login?newversion=true';
@@ -35,7 +35,7 @@
   const FAVORITES_KEY = 'ybu_seat_helper_favorites_v1';
   const PREFS_KEY = 'ybu_seat_helper_prefs_v2';
   const UI_STATE_KEY = 'ybu_seat_helper_ui_state_v1';
-  const SCAN_CACHE_KEY = 'ybu_seat_helper_scan_cache_v1';
+  const SCAN_CACHE_KEY = 'ybu_seat_helper_scan_cache_v2';
   const CAPTURED_APIS_KEY = 'ybu_seat_helper_captured_apis_v1';
   const SENSITIVE_KEY_RE = /(uid|user|name|phone|mobile|student|card|token|cookie|enc|email|idcard)/i;
   const SAFE_NAME_KEYS = new Set([
@@ -446,9 +446,40 @@
     return { occupied, warnings };
   }
 
-  function buildRoomAvailability(room, occupiedMap, afterMin = null) {
+  function parseDisabledSeatsFromRoomInfo(rawInfoPayload, seatPadWidth = 3) {
+    const data = rawInfoPayload && typeof rawInfoPayload === 'object' ? rawInfoPayload.data : null;
+    const attrs = data && typeof data === 'object' ? data.seatAttributes : null;
+    if (!Array.isArray(attrs) || attrs.length === 0) return [];
+    const disabled = new Set();
+    for (const entry of attrs) {
+      if (!entry || typeof entry !== 'object') continue;
+      const isReserve = entry.isReserve;
+      if (isReserve === 0 || isReserve === false || String(isReserve).trim() === '0') {
+        const seatNum = normalizeSeatNum(entry.seatNum, seatPadWidth);
+        if (seatNum) disabled.add(seatNum);
+      }
+    }
+    return Array.from(disabled).sort();
+  }
+
+  function buildRoomAvailability(room, occupiedMap, afterMin = null, disabledSeats = []) {
+    const disabledSet = new Set(
+      (disabledSeats || []).map((s) => normalizeSeatNum(s, room.seatPadWidth)).filter(Boolean)
+    );
     const seats = [];
     for (const seatNum of room.seatNumbers()) {
+      if (disabledSet.has(seatNum)) {
+        seats.push({
+          room,
+          seatNum,
+          busy: [],
+          free: [],
+          longestFree: null,
+          longestFreeAfter: null,
+          disabled: true,
+        });
+        continue;
+      }
       const busy = mergeIntervals(occupiedMap[seatNum] || [], room.openStart, room.openEnd);
       const free = computeFreeIntervals(room.openStart, room.openEnd, busy, room.pauseIntervals);
       const longest = longestFreeInterval(free, null);
@@ -460,6 +491,7 @@
         free,
         longestFree: longest,
         longestFreeAfter: longestAfter,
+        disabled: false,
       });
     }
     return seats;
@@ -468,8 +500,13 @@
   function buildRoomSummary(room, avails, queryStart, queryEnd) {
     const totalSeats = avails.length || room.capacity || 0;
     let freeCount = 0;
+    let disabledCount = 0;
     let longestFreeMin = 0;
     for (const item of avails) {
+      if (item.disabled) {
+        disabledCount += 1;
+        continue;
+      }
       if (coveringFreeInterval(item.free, queryStart, queryEnd)) {
         freeCount += 1;
       }
@@ -477,9 +514,12 @@
         longestFreeMin = item.longestFree.durationMin;
       }
     }
-    const freeRate = totalSeats > 0 ? Math.round((freeCount / totalSeats) * 100) : 0;
+    const bookableSeats = Math.max(0, totalSeats - disabledCount);
+    const freeRate = bookableSeats > 0 ? Math.round((freeCount / bookableSeats) * 100) : 0;
     return {
       totalSeats,
+      disabledCount,
+      bookableSeats,
       freeCount,
       freeRate,
       longestFreeMin,
@@ -1049,6 +1089,9 @@
   }
 
   function classifySeatStatus(avail, queryStart, queryEnd) {
+    if (avail && avail.disabled) {
+      return 'disabled';
+    }
     if (!avail || !Array.isArray(avail.free) || avail.free.length === 0) {
       return 'full';
     }
@@ -1157,7 +1200,7 @@
 
   function serializeScanCache(deptIdEnc, day, rawRoomItems, occupancyByRoom, savedAt = Date.now()) {
     return JSON.stringify({
-      version: 1,
+      version: 2,
       deptIdEnc: String(deptIdEnc || ''),
       day: String(day || ''),
       savedAt: Number(savedAt) || Date.now(),
@@ -1172,7 +1215,7 @@
       const parsed = JSON.parse(rawJson);
       if (
         !parsed ||
-        parsed.version !== 1 ||
+        parsed.version !== 2 ||
         parsed.deptIdEnc !== expectedDeptIdEnc ||
         parsed.day !== expectedDay ||
         !Array.isArray(parsed.rawRoomItems) ||
@@ -1282,6 +1325,7 @@
       longestFreeInterval,
       parseRoomItem,
       parseUsedTimesPayload,
+      parseDisabledSeatsFromRoomInfo,
       buildRoomAvailability,
       buildRoomSummary,
       FLOOR_PLANS,
@@ -1764,6 +1808,13 @@
     return cache[roomId].occupied;
   }
 
+  function getActiveDisabledSeats(roomId) {
+    if (state.demoMode) return [];
+    const cache = state.occupancyByDay[state.day];
+    if (!cache || !cache[roomId]) return [];
+    return Array.isArray(cache[roomId].disabledSeats) ? cache[roomId].disabledSeats : [];
+  }
+
   function isRoomScanned(roomId) {
     return getActiveOccupancyMap(roomId) !== null;
   }
@@ -1867,6 +1918,13 @@
     };
   }
 
+  async function fetchRoomInfoRaw(roomId, day) {
+    return fetchJsonSameOrigin('/data/apps/seat/room/info', {
+      id: roomId,
+      day,
+    });
+  }
+
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
@@ -1907,9 +1965,13 @@
             );
           } else {
             await sleep(80);
-            const raw = await fetchRoomFullDayOccupancyRaw(room, state.day);
+            const [raw, infoRaw] = await Promise.all([
+              fetchRoomFullDayOccupancyRaw(room, state.day),
+              fetchRoomInfoRaw(room.id, state.day).catch(() => null),
+            ]);
             const parsed = parseUsedTimesPayload(raw, room.seatPadWidth);
-            dayCache[room.id] = parsed;
+            const disabledSeats = infoRaw ? parseDisabledSeatsFromRoomInfo(infoRaw, room.seatPadWidth) : [];
+            dayCache[room.id] = { occupied: parsed.occupied, disabledSeats, warnings: parsed.warnings };
             warnings.push(...parsed.warnings.map((w) => `[${room.id} ${room.fullName}] ${w}`));
           }
         } catch (err) {
@@ -2156,6 +2218,7 @@
     .badge.free { background: var(--free-soft); color: var(--free); border-color: transparent; }
     .badge.amber { background: var(--amber-soft); color: var(--amber); border-color: transparent; }
     .badge.busy { background: var(--busy-soft); color: var(--busy); border-color: transparent; }
+    .badge.disabled { background: var(--surface-2); color: var(--text-3); border-color: var(--border); }
     .badge.accent { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
     .room-name { font-size: 15px; font-weight: 700; }
     .meta { font-size: 12px; color: var(--text-2); }
@@ -2227,6 +2290,7 @@
     .seat-chip.low { background: var(--amber-soft); border-color: rgba(245, 158, 11, .35); }
     .seat-chip.partial { background: var(--amber-soft); border-color: rgba(245, 158, 11, .45); }
     .seat-chip.full { background: var(--busy-soft); border-color: rgba(239, 68, 68, .4); }
+    .seat-chip.disabled { background: var(--surface-2); border-style: dashed; border-color: var(--border); opacity: 0.72; }
     .seat-chip .num { font-size: 13px; font-weight: 800; }
     .seat-chip .dur { font-size: 11px; color: var(--text-2); }
     .detail-drawer {
@@ -2280,6 +2344,7 @@
     .swatch.free { background: #4ade80; }
     .swatch.partial { background: #fbbf24; }
     .swatch.full { background: #f87171; }
+    .swatch.disabled { background: repeating-linear-gradient(135deg, #cbd5e1 0 3px, #94a3b8 3px 6px); }
     .swatch.unknown { background: #cbd5e1; }
     .zoom-ctrl { display: inline-flex; align-items: center; gap: 4px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 2px; }
     .zoom-ctrl button { border: none; background: transparent; color: var(--text); font-weight: 700; width: 28px; height: 26px; border-radius: 6px; cursor: pointer; font-size: 14px; }
@@ -2360,6 +2425,8 @@
     .map-seat.free { background: #4ade80; color: #052e16; }
     .map-seat.partial { background: #fbbf24; color: #451a03; }
     .map-seat.full { background: #f87171; color: #450a0a; }
+    .map-seat.disabled { background: repeating-linear-gradient(135deg, #cbd5e1 0 4px, #e2e8f0 4px 8px); color: #64748b; }
+    .shell[data-theme="dark"] .map-seat.disabled { background: repeating-linear-gradient(135deg, #1e293b 0 4px, #334155 4px 8px); color: #64748b; }
     .map-seat.unknown { background: #e2e8f0; color: #334155; }
     .shell[data-theme="dark"] .map-seat.unknown { background: #334155; color: #e2e8f0; }
     .map-seat.dimmed { opacity: 0.22; }
@@ -2856,7 +2923,7 @@
       const occ = getActiveOccupancyMap(room.id);
       if (occ !== null) {
         scannedRoomCount += 1;
-        const avails = buildRoomAvailability(room, occ);
+        const avails = buildRoomAvailability(room, occ, null, getActiveDisabledSeats(room.id));
         const sum = buildRoomSummary(room, avails, startMin, endMin);
         totalSeats += sum.totalSeats;
         totalFree += sum.freeCount;
@@ -2887,7 +2954,11 @@
               level = sum.freeRate >= 50 ? 'free' : sum.freeRate >= 20 ? 'amber' : 'busy';
               statusHtml = `
                 <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
-                  <span>全程空位 <strong>${sum.freeCount}</strong> / ${sum.totalSeats} 座</span>
+                  <span>${
+                    sum.disabledCount > 0
+                      ? `全程空位 <strong>${sum.freeCount}</strong> / ${sum.bookableSeats} 可约（${sum.disabledCount} 禁约）`
+                      : `全程空位 <strong>${sum.freeCount}</strong> / ${sum.totalSeats} 座`
+                  }</span>
                   <span class="badge ${level}">${sum.freeRate}% 空闲</span>
                 </div>
                 <div class="heat-track"><div class="heat-fill ${level}" style="width:${sum.freeRate}%"></div></div>
@@ -3148,7 +3219,7 @@
       const occ = getActiveOccupancyMap(room.id);
       if (occ === null) continue;
       scannedRooms += 1;
-      const avails = buildRoomAvailability(room, occ);
+      const avails = buildRoomAvailability(room, occ, null, getActiveDisabledSeats(room.id));
       totalSeats += avails.length;
       for (const item of avails) {
         const favKey = `${room.id}:${item.seatNum}`;
@@ -3184,6 +3255,9 @@
     const modeLabel =
       statusMode === 'all' ? '个座位' : statusMode === 'busy' ? '个部分/已占座位' : '个全程空位';
     const formatSeatStatusBadge = ({ status, cov, durMin }) => {
+      if (status === 'disabled') {
+        return `<span class="badge disabled">系统不可预约（停用/保留）</span>`;
+      }
       if (cov) {
         return `<span class="badge free">覆盖 ${escapeHtml(formatRange(cov))} · ${formatDuration(durMin)}</span>`;
       }
@@ -3247,8 +3321,10 @@
           ? (() => {
               const { item, favKey } = selectedMatch;
               const isFav = state.favorites.has(favKey);
-              const busyTxt = item.busy.map(formatRange).join(', ') || '全天无人预约';
-              const freeTxt = item.free.map(formatRange).join(', ') || '无';
+              const busyTxt = item.disabled
+                ? '该座位在超星后台设为不可预约（isReserve=0）'
+                : item.busy.map(formatRange).join(', ') || '全天无人预约';
+              const freeTxt = item.disabled ? '不可约' : item.free.map(formatRange).join(', ') || '无';
               return `
                 <div class="detail-drawer">
                   <div class="seat-top">
@@ -3277,12 +3353,18 @@
             <div class="seat-chip-grid">
               ${items
                 .map(({ item, status, cov, durMin, favKey }) => {
-                  const tier = !cov
-                    ? (status === 'full' ? 'full' : 'partial')
-                    : (durMin >= 480 ? 'high' : durMin >= 240 ? 'mid' : 'low');
-                  const durLabel = !cov
-                    ? (status === 'full' ? '已满' : `冲突·${formatDuration(durMin)}`)
-                    : formatDuration(durMin);
+                  const tier =
+                    status === 'disabled'
+                      ? 'disabled'
+                      : !cov
+                        ? (status === 'full' ? 'full' : 'partial')
+                        : (durMin >= 480 ? 'high' : durMin >= 240 ? 'mid' : 'low');
+                  const durLabel =
+                    status === 'disabled'
+                      ? '不可约'
+                      : !cov
+                        ? (status === 'full' ? '已满' : `冲突·${formatDuration(durMin)}`)
+                        : formatDuration(durMin);
                   const sel = favKey === state.selectedSeatKey ? ' selected' : '';
                   const star = state.favorites.has(favKey) ? '★ ' : '';
                   return `<button class="seat-chip ${tier}${sel}" data-pick-seat="${escapeHtml(favKey)}">
@@ -3439,7 +3521,7 @@
       const occ = getActiveOccupancyMap(room.id);
       if (occ === null) continue;
       scannedRooms += 1;
-      for (const item of buildRoomAvailability(room, occ, afterMin)) {
+      for (const item of buildRoomAvailability(room, occ, afterMin, getActiveDisabledSeats(room.id))) {
         const iv = afterMin === null ? item.longestFree : item.longestFreeAfter;
         if (!iv || iv.durationMin < minDurationMin) continue;
         ranked.push({ item, iv, favKey: `${room.id}:${item.seatNum}` });
@@ -3594,13 +3676,18 @@
               let statusHtml = `<span class="meta">${room ? '尚未扫描该区实时占座' : `房间 ID ${escapeHtml(rid)}`}</span>`;
               let tlHtml = '';
               if (room && occ) {
-                const busy = mergeIntervals(occ[snum] || [], room.openStart, room.openEnd);
-                const free = computeFreeIntervals(room.openStart, room.openEnd, busy, room.pauseIntervals);
-                const best = longestFreeInterval(free);
-                statusHtml = best
-                  ? `<span class="badge free">最长连续 ${escapeHtml(formatRange(best))} (${formatDuration(best.durationMin)})</span>`
-                  : `<span class="badge busy">全天已占满</span>`;
-                tlHtml = renderTimelineHtml(room, busy);
+                const isDisabled = getActiveDisabledSeats(room.id).includes(snum);
+                if (isDisabled) {
+                  statusHtml = `<span class="badge disabled">系统不可预约（停用/保留）</span>`;
+                } else {
+                  const busy = mergeIntervals(occ[snum] || [], room.openStart, room.openEnd);
+                  const free = computeFreeIntervals(room.openStart, room.openEnd, busy, room.pauseIntervals);
+                  const best = longestFreeInterval(free);
+                  statusHtml = best
+                    ? `<span class="badge free">最长连续 ${escapeHtml(formatRange(best))} (${formatDuration(best.durationMin)})</span>`
+                    : `<span class="badge busy">全天已占满</span>`;
+                  tlHtml = renderTimelineHtml(room, busy);
+                }
               }
               const jump = room
                 ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(room.selectUrl(state.day))}" target="_blank" rel="noopener">去选座 →</a>`
@@ -3955,45 +4042,40 @@
         const seatReservesLength =
           usedDataObj && Array.isArray(usedDataObj.seatReserves) ? usedDataObj.seatReserves.length : 0;
 
-        const roomInfoOk = Boolean(roomInfo4906 && !roomInfo4906.error && Array.isArray(roomInfo4906.dataKeys));
-        const text = roomInfoOk
-          ? JSON.stringify(
-              {
-                day: state.day,
-                deptIdEnc: state.deptIdEnc,
-                checkedAt: new Date().toISOString(),
-                probe: {
-                  roomInfo4906,
-                  roomId: 4906,
-                  parsedOccupiedSeatCount: seatCount,
-                  seatReservesLength,
-                  unoccupiedSeatsSample,
-                  selectDomSeat217,
-                  warnings: parsed.warnings.concat(winParsed.warnings),
-                },
-              },
-              null,
-              2
-            )
-          : buildProbeReportText({
-              roomInfo4906,
-              roomListCount: rooms.length,
+        const text = JSON.stringify(
+          {
+            day: state.day,
+            deptIdEnc: state.deptIdEnc,
+            checkedAt: new Date().toISOString(),
+            probe: {
               roomId: 4906,
-              endpoint: 'POST /data/apps/seat/getusedseatnums',
-              queryWindow: `${state.queryFrom}-${state.queryTo}`,
               parsedOccupiedSeatCount: seatCount,
-              parsedIntervalCount: intervalCount,
-              usedSeatsDataKeys,
-              seatReservesLength,
-              unoccupiedSeatsSample,
-              windowDiff,
-              resourceSeatUrls,
-              selectHtmlApiPaths,
-              selectHtmlSnippets,
-              extraEndpoints,
-              selectDomSeat217,
+              disabledSeatsCount: roomInfo4906 && roomInfo4906.status === 200
+                ? roomInfo4906.seatAttributesCount
+                : 0,
+              disabledSeats:
+                roomInfo4906 && roomInfo4906.status === 200 && Array.isArray(roomInfo4906.seatAttributes)
+                  ? parseDisabledSeatsFromRoomInfo({ data: { seatAttributes: roomInfo4906.seatAttributes } }, 3)
+                  : [],
+              unoccupiedBookableSeatsSample: unoccupiedSeatsSample.filter(
+                (s) =>
+                  !(
+                    roomInfo4906 &&
+                    Array.isArray(roomInfo4906.seatAttributes) &&
+                    parseDisabledSeatsFromRoomInfo(
+                      { data: { seatAttributes: roomInfo4906.seatAttributes } },
+                      3
+                    ).includes(s)
+                  )
+              ),
+              roomInfoStatus: roomInfo4906 ? roomInfo4906.status : 0,
               warnings: parsed.warnings.concat(winParsed.warnings),
-            });
+            },
+            capturedSeatApis: compactCapturedApis(capturedRequests),
+          },
+          null,
+          2
+        );
         state.lastProbeText = text;
         pre.textContent = text;
       } catch (err) {
@@ -4036,19 +4118,24 @@
     if (hasScan) {
       const status = classifySeatStatus(avail, startMin, endMin);
       const cov = coveringFreeInterval(avail.free, startMin, endMin);
-      if (status === 'free_long' && cov) {
-        statusBadge = `<span class="badge free">全程空闲 · 连续 ${formatDuration(cov.endMin - cov.startMin)}（${escapeHtml(formatRange(cov))}）</span>`;
-      } else if (status === 'free' && cov) {
-        statusBadge = `<span class="badge free">全程空闲 · 连续 ${formatDuration(cov.endMin - cov.startMin)}（${escapeHtml(formatRange(cov))}）</span>`;
-      } else if (status === 'partial') {
-        statusBadge = `<span class="badge amber">该时段有冲突 · 部分时段空闲</span>`;
+      if (status === 'disabled') {
+        statusBadge = `<span class="badge disabled">系统不可预约（isReserve=0）</span>`;
+        detailMeta = '该座位在超星后台被设为停用/保留（不可预约），因此在原选座页显示为灰色。';
       } else {
-        statusBadge = `<span class="badge busy">全天已占满</span>`;
+        if (status === 'free_long' && cov) {
+          statusBadge = `<span class="badge free">全程空闲 · 连续 ${formatDuration(cov.endMin - cov.startMin)}（${escapeHtml(formatRange(cov))}）</span>`;
+        } else if (status === 'free' && cov) {
+          statusBadge = `<span class="badge free">全程空闲 · 连续 ${formatDuration(cov.endMin - cov.startMin)}（${escapeHtml(formatRange(cov))}）</span>`;
+        } else if (status === 'partial') {
+          statusBadge = `<span class="badge amber">该时段有冲突 · 部分时段空闲</span>`;
+        } else {
+          statusBadge = `<span class="badge busy">全天已占满</span>`;
+        }
+        tlHtml = renderTimelineHtml(room, avail.busy, startMin, endMin);
+        const busyTxt = avail.busy.map(formatRange).join(', ') || '全天无人预约';
+        const freeTxt = avail.free.map(formatRange).join(', ') || '无空闲';
+        detailMeta = `已占：${busyTxt} ｜ 空闲：${freeTxt}`;
       }
-      tlHtml = renderTimelineHtml(room, avail.busy, startMin, endMin);
-      const busyTxt = avail.busy.map(formatRange).join(', ') || '全天无人预约';
-      const freeTxt = avail.free.map(formatRange).join(', ') || '无空闲';
-      detailMeta = `已占：${busyTxt} ｜ 空闲：${freeTxt}`;
     }
 
     return `
@@ -4095,10 +4182,10 @@
     const occ = room ? getActiveOccupancyMap(room.id) : null;
     const scanned = occ !== null;
     const availMap = new Map();
-    const stats = { free_long: 0, free: 0, partial: 0, full: 0 };
+    const stats = { free_long: 0, free: 0, partial: 0, full: 0, disabled: 0 };
 
     if (room && scanned) {
-      for (const item of buildRoomAvailability(room, occ)) {
+      for (const item of buildRoomAvailability(room, occ, null, getActiveDisabledSeats(room.id))) {
         availMap.set(item.seatNum, item);
         stats[classifySeatStatus(item, startMin, endMin)] += 1;
       }
@@ -4123,13 +4210,17 @@
       const isHit = isSearchHit(seatNum);
       let tip = `${seatNum}号`;
       if (scanned && avail) {
-        const cov = coveringFreeInterval(avail.free, startMin, endMin);
-        if (cov) {
-          tip += ` · 全程空闲 ${formatRange(cov)} (${formatDuration(cov.endMin - cov.startMin)})`;
-        } else if (avail.free.length > 0) {
-          tip += ` · 部分空闲: ${avail.free.map(formatRange).join(', ')}`;
+        if (avail.disabled) {
+          tip += ' · 系统不可预约（停用/保留）';
         } else {
-          tip += ' · 全天已满';
+          const cov = coveringFreeInterval(avail.free, startMin, endMin);
+          if (cov) {
+            tip += ` · 全程空闲 ${formatRange(cov)} (${formatDuration(cov.endMin - cov.startMin)})`;
+          } else if (avail.free.length > 0) {
+            tip += ` · 部分空闲: ${avail.free.map(formatRange).join(', ')}`;
+          } else {
+            tip += ' · 全天已满';
+          }
         }
       } else {
         tip += ' · 未扫描';
@@ -4154,7 +4245,9 @@
     } else if (plan) {
       const scale = Number(state.mapZoom || 1).toFixed(2);
       const summaryTxt = scanned
-        ? `长时全程空 ${stats.free_long} ｜ 全程空 ${stats.free} ｜ 部分空 ${stats.partial} ｜ 已满 ${stats.full}`
+        ? `长时全程空 ${stats.free_long} ｜ 全程空 ${stats.free} ｜ 部分空 ${stats.partial} ｜ 已满 ${stats.full}${
+            stats.disabled > 0 ? ` ｜ 不可约 ${stats.disabled}` : ''
+          }`
         : `共 ${plan.totalSeats} 座 · 点「扫描全馆」或切「演示预览」点亮实时颜色`;
 
       let innerMapHtml = '';
@@ -4364,6 +4457,7 @@
             <span><i class="swatch free"></i>全程空闲</span>
             <span><i class="swatch partial"></i>部分时段空</span>
             <span><i class="swatch full"></i>全天已满</span>
+            <span><i class="swatch disabled"></i>不可预约</span>
             <span><i class="swatch unknown"></i>未扫描</span>
             <label class="check-inline" style="margin-left:6px;">
               <input type="checkbox" id="mOnlyFree"${state.mapOnlyFree ? ' checked' : ''} />
