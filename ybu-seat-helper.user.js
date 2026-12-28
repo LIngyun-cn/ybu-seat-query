@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         延边大学图书馆 · 超级查座助手
 // @namespace    https://office.chaoxing.com/
-// @version      0.5.5
+// @version      0.5.6
 // @description  在超星学习通延边大学图书馆座位预约页面内加载全屏 Web 应用前端：全馆 11 张 1:1 矢量座位图点选（2,275 座）、总览热力、跨楼层查空座、30分钟时间轴、最长空闲榜、收藏与接口自检，零跨域、免复制 Cookie。
 // @author       LIngyun-cn
 // @license      MIT
@@ -18,7 +18,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.5';
+  const SCRIPT_VERSION = '0.5.6';
   const DEFAULT_DEPT_ID_ENC = '98df8bfefd90a91e';
   const APP_ENTRY_URL = `https://office.chaoxing.com/front/third/apps/seat/index?fidEnc=${DEFAULT_DEPT_ID_ENC}#app`;
   const CHAOXING_LOGIN_BASE = 'https://passport2.chaoxing.com/login?newversion=true';
@@ -3885,30 +3885,115 @@
           }
         }
 
+        let roomInfo4906 = null;
+        try {
+          const infoUrl = `/data/apps/seat/room/info?id=4906&day=${encodeURIComponent(state.day)}`;
+          const infoRes = await fetch(new URL(infoUrl, window.location.origin).toString(), {
+            method: 'GET',
+            credentials: 'include',
+            headers: { Accept: 'application/json, text/plain, */*' },
+          });
+          const infoTxt = await infoRes.text();
+          if (infoTxt && infoTxt.trim().startsWith('{')) {
+            const infoObj = JSON.parse(infoTxt);
+            const infoData = infoObj && infoObj.data && typeof infoObj.data === 'object' ? infoObj.data : {};
+            const attrs = infoData.seatAttributes;
+            let seatAttributesCount = 0;
+            const seatAttributesMatch = [];
+            if (Array.isArray(attrs)) {
+              seatAttributesCount = attrs.length;
+              for (const item of attrs) {
+                const s = JSON.stringify(item || '');
+                if (/(^|[^0-9])(217|0?01)([^0-9]|$)/.test(s)) {
+                  seatAttributesMatch.push(sanitizeForProbe(item));
+                  if (seatAttributesMatch.length >= 4) break;
+                }
+              }
+            } else if (attrs && typeof attrs === 'object') {
+              const keys = Object.keys(attrs);
+              seatAttributesCount = keys.length;
+              for (const k of keys) {
+                if (/(^|[^0-9])(217|0?01)([^0-9]|$)/.test(k)) {
+                  seatAttributesMatch.push({ key: k, value: sanitizeForProbe(attrs[k]) });
+                  if (seatAttributesMatch.length >= 4) break;
+                }
+              }
+            }
+            const seatRoomSeatKeys = {};
+            if (infoData.seatRoom && typeof infoData.seatRoom === 'object') {
+              for (const [k, v] of Object.entries(infoData.seatRoom)) {
+                if (/(seat|disable|forbid|unusable|stop|pause|lock|black|status|num)/i.test(k)) {
+                  seatRoomSeatKeys[k] = sanitizeForProbe(v);
+                }
+              }
+            }
+            const m217 = /(^|[^0-9])217([^0-9]|$)/.exec(infoTxt);
+            const match217Snippet = m217
+              ? redactSnippet(
+                  infoTxt.slice(Math.max(0, m217.index - 120), Math.min(infoTxt.length, m217.index + 180))
+                )
+              : '';
+            roomInfo4906 = {
+              status: infoRes.status,
+              dataKeys: Object.keys(infoData),
+              seatAttributesCount,
+              seatAttributesMatch,
+              seatAttributes: truncateSample(sanitizeForProbe(attrs), 1500),
+              seatIntervalMap: truncateSample(sanitizeForProbe(infoData.seatIntervalMap), 800),
+              seatLabels: truncateSample(sanitizeForProbe(infoData.seatLabels), 800),
+              seatRoomSeatKeys: truncateSample(seatRoomSeatKeys, 800),
+              match217Snippet,
+            };
+          }
+        } catch (err) {
+          roomInfo4906 = { error: String((err && err.message) || err) };
+        }
+
         capturedRequests = loadCapturedApis();
         const usedDataObj = usedRaw && usedRaw.data && typeof usedRaw.data === 'object' ? usedRaw.data : null;
         const usedSeatsDataKeys = usedDataObj && !Array.isArray(usedDataObj) ? Object.keys(usedDataObj) : [];
         const seatReservesLength =
           usedDataObj && Array.isArray(usedDataObj.seatReserves) ? usedDataObj.seatReserves.length : 0;
 
-        const text = buildProbeReportText({
-          roomListCount: rooms.length,
-          roomId: 4906,
-          endpoint: 'POST /data/apps/seat/getusedseatnums',
-          queryWindow: `${state.queryFrom}-${state.queryTo}`,
-          parsedOccupiedSeatCount: seatCount,
-          parsedIntervalCount: intervalCount,
-          usedSeatsDataKeys,
-          seatReservesLength,
-          unoccupiedSeatsSample,
-          windowDiff,
-          resourceSeatUrls,
-          selectHtmlApiPaths,
-          selectHtmlSnippets,
-          extraEndpoints,
-          selectDomSeat217,
-          warnings: parsed.warnings.concat(winParsed.warnings),
-        });
+        const roomInfoOk = Boolean(roomInfo4906 && !roomInfo4906.error && Array.isArray(roomInfo4906.dataKeys));
+        const text = roomInfoOk
+          ? JSON.stringify(
+              {
+                day: state.day,
+                deptIdEnc: state.deptIdEnc,
+                checkedAt: new Date().toISOString(),
+                probe: {
+                  roomInfo4906,
+                  roomId: 4906,
+                  parsedOccupiedSeatCount: seatCount,
+                  seatReservesLength,
+                  unoccupiedSeatsSample,
+                  selectDomSeat217,
+                  warnings: parsed.warnings.concat(winParsed.warnings),
+                },
+              },
+              null,
+              2
+            )
+          : buildProbeReportText({
+              roomInfo4906,
+              roomListCount: rooms.length,
+              roomId: 4906,
+              endpoint: 'POST /data/apps/seat/getusedseatnums',
+              queryWindow: `${state.queryFrom}-${state.queryTo}`,
+              parsedOccupiedSeatCount: seatCount,
+              parsedIntervalCount: intervalCount,
+              usedSeatsDataKeys,
+              seatReservesLength,
+              unoccupiedSeatsSample,
+              windowDiff,
+              resourceSeatUrls,
+              selectHtmlApiPaths,
+              selectHtmlSnippets,
+              extraEndpoints,
+              selectDomSeat217,
+              warnings: parsed.warnings.concat(winParsed.warnings),
+            });
         state.lastProbeText = text;
         pre.textContent = text;
       } catch (err) {
