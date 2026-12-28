@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         延边大学图书馆 · 超级查座助手
 // @namespace    https://office.chaoxing.com/
-// @version      0.5.4
+// @version      0.5.5
 // @description  在超星学习通延边大学图书馆座位预约页面内加载全屏 Web 应用前端：全馆 11 张 1:1 矢量座位图点选（2,275 座）、总览热力、跨楼层查空座、30分钟时间轴、最长空闲榜、收藏与接口自检，零跨域、免复制 Cookie。
 // @author       LIngyun-cn
 // @license      MIT
@@ -18,7 +18,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.4';
+  const SCRIPT_VERSION = '0.5.5';
   const DEFAULT_DEPT_ID_ENC = '98df8bfefd90a91e';
   const APP_ENTRY_URL = `https://office.chaoxing.com/front/third/apps/seat/index?fidEnc=${DEFAULT_DEPT_ID_ENC}#app`;
   const CHAOXING_LOGIN_BASE = 'https://passport2.chaoxing.com/login?newversion=true';
@@ -1215,6 +1215,19 @@
     };
   }
 
+  function truncateSample(sample, maxLen = 900) {
+    if (sample === null || sample === undefined) return sample;
+    try {
+      const str = JSON.stringify(sample);
+      if (typeof str === 'string' && str.length > maxLen) {
+        return { _truncated: true, length: str.length, preview: str.slice(0, maxLen) };
+      }
+      return sample;
+    } catch (_err) {
+      return '<unserializable>';
+    }
+  }
+
   function compactCapturedApis(list) {
     if (!Array.isArray(list)) return [];
     const seen = new Set();
@@ -1222,6 +1235,7 @@
     for (const entry of list) {
       if (!entry || typeof entry !== 'object') continue;
       const pathname = String(entry.url || '').split('?')[0];
+      if (pathname.includes('/data/apps/seat/i18n')) continue;
       const dedupKey = `${String(entry.method || 'GET').toUpperCase()} ${pathname} ${entry.pagePath || ''}`;
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);
@@ -1238,7 +1252,7 @@
         contains217: Boolean(entry.contains217),
         sample: isNoisy
           ? { omittedForBrevity: true, dataKeys: Array.isArray(entry.dataKeys) ? entry.dataKeys : [] }
-          : entry.sample,
+          : truncateSample(entry.sample, 900),
       });
     }
     return out;
@@ -1546,6 +1560,7 @@
       const urlObj = new URL(rawUrl, window.location.origin);
       if (urlObj.origin !== window.location.origin) return;
       if (!urlObj.pathname.includes('/data/apps/seat/')) return;
+      if (urlObj.pathname.includes('/data/apps/seat/i18n')) return;
       const safeParams = new URLSearchParams();
       for (const [k, v] of urlObj.searchParams.entries()) {
         if (!SAFE_NAME_KEYS.has(k) && SENSITIVE_KEY_RE.test(k)) {
@@ -3735,11 +3750,51 @@
           // ignore
         }
 
+        const redactSnippet = (raw) =>
+          String(raw || '')
+            .replace(/("(?:uid|user\w*|token|cookie|enc|fidEnc|deptIdEnc|phone|mobile|email|idcard|student\w*)"\s*:\s*)(?:"[^"]*"|\d+)/gi, '$1"<redacted>"')
+            .replace(/((?:fidEnc|deptIdEnc|uid|token|cookie|enc)=)[^&"'\\s]+/gi, '$1<redacted>');
+
+        const selectHtmlApiPaths = [];
+        const selectHtmlSnippets = [];
+        try {
+          const selectUrl = `/front/third/apps/seat/select?id=4906&day=${encodeURIComponent(state.day)}&backLevel=2&fidEnc=${encodeURIComponent(state.deptIdEnc)}`;
+          const htmlRes = await fetch(new URL(selectUrl, window.location.origin).toString(), {
+            method: 'GET',
+            credentials: 'include',
+          });
+          const htmlTxt = await htmlRes.text();
+          const pathMatches = htmlTxt.match(/\/data\/apps\/seat\/[a-zA-Z0-9_/-]+/g) || [];
+          const seenPaths = new Set();
+          for (const p of pathMatches) {
+            if (p.includes('/i18n') || seenPaths.has(p)) continue;
+            seenPaths.add(p);
+            selectHtmlApiPaths.push(p);
+          }
+          const kwRe = /(?:disable|forbid|unusable|seatStop|seatStatus|seatPause|blackSeat|(^|[^0-9])217([^0-9]|$))/gi;
+          let m;
+          const seenKw = new Set();
+          while ((m = kwRe.exec(htmlTxt)) !== null && selectHtmlSnippets.length < 5) {
+            const label = m[0].trim().toLowerCase().slice(0, 16);
+            if (seenKw.has(label)) continue;
+            seenKw.add(label);
+            const sIdx = Math.max(0, m.index - 80);
+            const eIdx = Math.min(htmlTxt.length, m.index + 140);
+            selectHtmlSnippets.push(redactSnippet(htmlTxt.slice(sIdx, eIdx).replace(/\s+/g, ' ')));
+          }
+        } catch (_err) {
+          // ignore
+        }
+
         const candidateExtra = [];
         const seenExtra = new Set();
         const pushExtra = (relUrl) => {
           if (!relUrl || seenExtra.has(relUrl)) return;
-          if (relUrl.includes('/data/apps/seat/room/list') || relUrl.includes('/data/apps/seat/getusedseatnums')) {
+          if (
+            relUrl.includes('/data/apps/seat/room/list') ||
+            relUrl.includes('/data/apps/seat/getusedseatnums') ||
+            relUrl.includes('/data/apps/seat/i18n')
+          ) {
             return;
           }
           seenExtra.add(relUrl);
@@ -3747,7 +3802,17 @@
         };
         for (const r of resourceRawUrls) pushExtra(r);
         pushExtra(`/data/apps/seat/room/info?id=4906&day=${encodeURIComponent(state.day)}`);
-        pushExtra('/data/apps/seat/config?roomId=4906');
+        pushExtra(`/data/apps/seat/room/info?roomId=4906&day=${encodeURIComponent(state.day)}`);
+        pushExtra(`/data/apps/seat/info?id=4906&day=${encodeURIComponent(state.day)}`);
+        pushExtra('/data/apps/seat/seat/list?roomId=4906');
+        pushExtra(`/data/apps/seat/config?roomId=4906&fidEnc=${encodeURIComponent(state.deptIdEnc)}`);
+        for (const p of selectHtmlApiPaths) {
+          if (/(info|seat|disable|unusable|stop|rule|pause)/i.test(p)) {
+            pushExtra(
+              `${p}?id=4906&roomId=4906&day=${encodeURIComponent(state.day)}&fidEnc=${encodeURIComponent(state.deptIdEnc)}`
+            );
+          }
+        }
 
         const extraEndpoints = [];
         for (const relUrl of candidateExtra) {
@@ -3771,13 +3836,23 @@
                 parsedExtra = '<non-json>';
               }
             }
-            extraEndpoints.push({
+            const has217 = typeof txt === 'string' && /(^|[^0-9])217([^0-9]|$)/.test(txt);
+            const item = {
               url: redactSameOriginUrl(relUrl),
               status: resp.status,
               dataKeys,
-              contains217: typeof txt === 'string' && /(^|[^0-9])217([^0-9]|$)/.test(txt),
-              sample: parsedExtra,
-            });
+              contains217: has217,
+              sample: truncateSample(parsedExtra, 900),
+            };
+            if (has217) {
+              const m217 = /(^|[^0-9])217([^0-9]|$)/.exec(txt);
+              if (m217) {
+                const si = Math.max(0, m217.index - 100);
+                const ei = Math.min(txt.length, m217.index + 160);
+                item.match217Snippet = redactSnippet(txt.slice(si, ei));
+              }
+            }
+            extraEndpoints.push(item);
           } catch (err) {
             extraEndpoints.push({
               url: redactSameOriginUrl(relUrl),
@@ -3828,6 +3903,8 @@
           unoccupiedSeatsSample,
           windowDiff,
           resourceSeatUrls,
+          selectHtmlApiPaths,
+          selectHtmlSnippets,
           extraEndpoints,
           selectDomSeat217,
           warnings: parsed.warnings.concat(winParsed.warnings),

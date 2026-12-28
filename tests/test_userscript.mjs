@@ -473,6 +473,17 @@ const compacted = toHostArray(
       contains217: true,
       sample: { data: { disableSeatNums: ['217', '218'] } },
     },
+    {
+      time: '15:40:08',
+      pagePath: '/front/third/apps/seat/select',
+      method: 'GET',
+      url: '/data/apps/seat/i18n',
+      status: 200,
+      reqBody: '',
+      dataKeys: ['messages'],
+      contains217: false,
+      sample: { data: { messages: { foo: 'bar' } } },
+    },
   ])
 );
 assert.equal(compacted.length, 2);
