@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         延边大学图书馆 · 超级查座助手
 // @namespace    https://office.chaoxing.com/
-// @version      0.5.3
+// @version      0.5.4
 // @description  在超星学习通延边大学图书馆座位预约页面内加载全屏 Web 应用前端：全馆 11 张 1:1 矢量座位图点选（2,275 座）、总览热力、跨楼层查空座、30分钟时间轴、最长空闲榜、收藏与接口自检，零跨域、免复制 Cookie。
 // @author       LIngyun-cn
 // @license      MIT
@@ -12,13 +12,13 @@
 // @match        https://office.chaoxing.com/front/third/apps/seat/*
 // @match        https://office.chaoxing.com/front/apps/seat/*
 // @grant        none
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.3';
+  const SCRIPT_VERSION = '0.5.4';
   const DEFAULT_DEPT_ID_ENC = '98df8bfefd90a91e';
   const APP_ENTRY_URL = `https://office.chaoxing.com/front/third/apps/seat/index?fidEnc=${DEFAULT_DEPT_ID_ENC}#app`;
   const CHAOXING_LOGIN_BASE = 'https://passport2.chaoxing.com/login?newversion=true';
@@ -1215,6 +1215,35 @@
     };
   }
 
+  function compactCapturedApis(list) {
+    if (!Array.isArray(list)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object') continue;
+      const pathname = String(entry.url || '').split('?')[0];
+      const dedupKey = `${String(entry.method || 'GET').toUpperCase()} ${pathname} ${entry.pagePath || ''}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      const isNoisy =
+        pathname.includes('/data/apps/seat/room/list') || pathname.includes('/data/apps/seat/getusedseatnums');
+      out.push({
+        time: entry.time,
+        pagePath: entry.pagePath || '',
+        method: entry.method,
+        url: entry.url,
+        status: entry.status,
+        reqBody: entry.reqBody,
+        dataKeys: Array.isArray(entry.dataKeys) ? entry.dataKeys : [],
+        contains217: Boolean(entry.contains217),
+        sample: isNoisy
+          ? { omittedForBrevity: true, dataKeys: Array.isArray(entry.dataKeys) ? entry.dataKeys : [] }
+          : entry.sample,
+      });
+    }
+    return out;
+  }
+
   // Node 单元测试导出入口（不影响浏览器环境）
   if (typeof window === 'undefined') {
     globalThis.__YBU_SEAT_TEST_HOOKS__ = {
@@ -1227,6 +1256,7 @@
       serializeScanCache,
       deserializeScanCache,
       diffOccupiedSeatSets,
+      compactCapturedApis,
       parseHHMM,
       formatHHMM,
       formatDuration,
@@ -1533,6 +1563,7 @@
         status,
         reqBody: sanitizeReqBody(reqBodyText),
         dataKeys: [],
+        contains217: typeof bodyText === 'string' && /(^|[^0-9])217([^0-9]|$)/.test(bodyText),
         sample: null,
       };
       if (bodyText && bodyText.trim().startsWith('{')) {
@@ -1825,6 +1856,8 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  let updateProgress = () => {};
+
   async function scanRooms(rooms, forceRefresh = false) {
     if (state.demoMode) {
       ensureDemoLoaded();
@@ -1903,8 +1936,9 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Shadow DOM 全屏现代前端 UI
+  // Shadow DOM 全屏现代前端 UI（document-start 下等 DOM 就绪再挂载）
   // ---------------------------------------------------------------------------
+  function mountApp() {
   const host = document.createElement('div');
   host.id = 'ybu-seat-app-root';
   host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483640;';
@@ -2585,11 +2619,11 @@
 
   dayInput.value = state.day;
 
-  function updateProgress(done, total, label) {
+  updateProgress = function (done, total, label) {
     const pct = total > 0 ? Math.round((done / total) * 100) : 0;
     progressFill.style.width = `${pct}%`;
     progressText.textContent = `${done}/${total} · ${label}`;
-  }
+  };
 
   function setAppOpen(isOpen) {
     if (isOpen && !state.open) {
@@ -3524,7 +3558,7 @@
         deptIdEnc: state.deptIdEnc,
         checkedAt: new Date().toISOString(),
         probe: probeResultObj,
-        capturedSeatApis: capturedRequests,
+        capturedSeatApis: compactCapturedApis(capturedRequests),
       },
       null,
       2
@@ -3650,7 +3684,7 @@
     );
     $('#probeRunBtn').addEventListener('click', async () => {
       const pre = $('#probePre');
-      pre.textContent = '正在检测 room/list 与 getusedseatnums（房间 4906 全天 vs 当前时段对比）...';
+      pre.textContent = '正在检测 room/list、getusedseatnums 及选座页隐藏接口（房间 4906）...';
       try {
         capturedRequests = loadCapturedApis();
         const rooms = await fetchRooms(true);
@@ -3665,7 +3699,122 @@
         const winRaw = await fetchRoomUsedSeatsRaw(4906, state.day, state.queryFrom, state.queryTo);
         const winParsed = parseUsedTimesPayload(winRaw, room4906 ? room4906.seatPadWidth : 3);
         const windowDiff = diffOccupiedSeatSets(parsed.occupied, winParsed.occupied);
+
+        const redactSameOriginUrl = (rawUrl) => {
+          try {
+            const u = new URL(rawUrl, window.location.origin);
+            const sp = new URLSearchParams();
+            for (const [k, v] of u.searchParams.entries()) {
+              sp.set(k, !SAFE_NAME_KEYS.has(k) && SENSITIVE_KEY_RE.test(k) ? '<redacted>' : v);
+            }
+            const qs = sp.toString();
+            return qs ? `${u.pathname}?${qs}` : u.pathname;
+          } catch (_err) {
+            return String(rawUrl || '');
+          }
+        };
+
+        const resourceRawUrls = [];
+        const resourceSeatUrls = [];
+        const seenRes = new Set();
+        try {
+          if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+            for (const ent of performance.getEntriesByType('resource')) {
+              const name = ent && ent.name ? String(ent.name) : '';
+              if (!name.includes('/data/apps/seat/')) continue;
+              const u = new URL(name, window.location.origin);
+              if (u.origin !== window.location.origin) continue;
+              const fullRel = `${u.pathname}${u.search}`;
+              if (seenRes.has(fullRel)) continue;
+              seenRes.add(fullRel);
+              resourceRawUrls.push(fullRel);
+              resourceSeatUrls.push(redactSameOriginUrl(name));
+            }
+          }
+        } catch (_err) {
+          // ignore
+        }
+
+        const candidateExtra = [];
+        const seenExtra = new Set();
+        const pushExtra = (relUrl) => {
+          if (!relUrl || seenExtra.has(relUrl)) return;
+          if (relUrl.includes('/data/apps/seat/room/list') || relUrl.includes('/data/apps/seat/getusedseatnums')) {
+            return;
+          }
+          seenExtra.add(relUrl);
+          candidateExtra.push(relUrl);
+        };
+        for (const r of resourceRawUrls) pushExtra(r);
+        pushExtra(`/data/apps/seat/room/info?id=4906&day=${encodeURIComponent(state.day)}`);
+        pushExtra('/data/apps/seat/config?roomId=4906');
+
+        const extraEndpoints = [];
+        for (const relUrl of candidateExtra) {
+          try {
+            const resp = await fetch(new URL(relUrl, window.location.origin).toString(), {
+              method: 'GET',
+              credentials: 'include',
+              headers: { Accept: 'application/json, text/plain, */*' },
+            });
+            const txt = await resp.text();
+            let parsedExtra = null;
+            let dataKeys = [];
+            if (txt && txt.trim().startsWith('{')) {
+              try {
+                const obj = JSON.parse(txt);
+                if (obj && obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data)) {
+                  dataKeys = Object.keys(obj.data);
+                }
+                parsedExtra = sanitizeForProbe(obj);
+              } catch (_err) {
+                parsedExtra = '<non-json>';
+              }
+            }
+            extraEndpoints.push({
+              url: redactSameOriginUrl(relUrl),
+              status: resp.status,
+              dataKeys,
+              contains217: typeof txt === 'string' && /(^|[^0-9])217([^0-9]|$)/.test(txt),
+              sample: parsedExtra,
+            });
+          } catch (err) {
+            extraEndpoints.push({
+              url: redactSameOriginUrl(relUrl),
+              error: String((err && err.message) || err),
+            });
+          }
+        }
+
+        const selectDomSeat217 = [];
+        if (isSelectPage && typeof document !== 'undefined') {
+          try {
+            const allEls = document.querySelectorAll('*');
+            for (const el of allEls) {
+              if (el.children && el.children.length > 0) continue;
+              const txt = (el.textContent || '').trim();
+              if (txt !== '217' && txt !== '0217') continue;
+              selectDomSeat217.push({
+                text: txt,
+                tag: el.tagName ? el.tagName.toLowerCase() : '',
+                className: typeof el.className === 'string' ? el.className : '',
+                parentClassName:
+                  el.parentElement && typeof el.parentElement.className === 'string'
+                    ? el.parentElement.className
+                    : '',
+              });
+              if (selectDomSeat217.length >= 3) break;
+            }
+          } catch (_err) {
+            // ignore
+          }
+        }
+
         capturedRequests = loadCapturedApis();
+        const usedDataObj = usedRaw && usedRaw.data && typeof usedRaw.data === 'object' ? usedRaw.data : null;
+        const usedSeatsDataKeys = usedDataObj && !Array.isArray(usedDataObj) ? Object.keys(usedDataObj) : [];
+        const seatReservesLength =
+          usedDataObj && Array.isArray(usedDataObj.seatReserves) ? usedDataObj.seatReserves.length : 0;
 
         const text = buildProbeReportText({
           roomListCount: rooms.length,
@@ -3674,10 +3823,14 @@
           queryWindow: `${state.queryFrom}-${state.queryTo}`,
           parsedOccupiedSeatCount: seatCount,
           parsedIntervalCount: intervalCount,
+          usedSeatsDataKeys,
+          seatReservesLength,
           unoccupiedSeatsSample,
           windowDiff,
+          resourceSeatUrls,
+          extraEndpoints,
+          selectDomSeat217,
           warnings: parsed.warnings.concat(winParsed.warnings),
-          usedSeatsSample: sanitizeForProbe(usedRaw),
         });
         state.lastProbeText = text;
         pre.textContent = text;
@@ -4306,5 +4459,12 @@
     !isSelectPage && (window.location.hash.toLowerCase().includes('app') || state.autoOpen);
   if (shouldAutoOpen) {
     setAppOpen(true);
+  }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mountApp, { once: true });
+  } else {
+    mountApp();
   }
 })();

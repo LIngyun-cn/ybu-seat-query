@@ -437,4 +437,47 @@ assert.equal(diffRes.windowSeatCount, 2);
 assert.deepEqual(toHostArray(diffRes.inWindowButNotFullDay), ['217']);
 assert.deepEqual(toHostArray(diffRes.inFullDayButNotWindow), ['001']);
 
+// 15. compactCapturedApis 去重与精简
+const compacted = toHostArray(
+  H.compactCapturedApis([
+    {
+      time: '15:40:18',
+      pagePath: '/front/third/apps/seat/select',
+      method: 'POST',
+      url: '/data/apps/seat/getusedseatnums',
+      status: 200,
+      reqBody: { roomId: '4906' },
+      dataKeys: ['seatReserves'],
+      contains217: false,
+      sample: { data: { seatReserves: [1, 2, 3] } },
+    },
+    {
+      time: '15:40:10',
+      pagePath: '/front/third/apps/seat/select',
+      method: 'POST',
+      url: '/data/apps/seat/getusedseatnums',
+      status: 200,
+      reqBody: { roomId: '4906' },
+      dataKeys: ['seatReserves'],
+      contains217: false,
+      sample: { data: { seatReserves: [1] } },
+    },
+    {
+      time: '15:40:09',
+      pagePath: '/front/third/apps/seat/select',
+      method: 'GET',
+      url: '/data/apps/seat/room/info?id=4906',
+      status: 200,
+      reqBody: '',
+      dataKeys: ['seatRoom', 'disableSeatNums'],
+      contains217: true,
+      sample: { data: { disableSeatNums: ['217', '218'] } },
+    },
+  ])
+);
+assert.equal(compacted.length, 2);
+assert.equal(compacted[0].sample.omittedForBrevity, true);
+assert.equal(compacted[1].contains217, true);
+assert.deepEqual(toHostArray(compacted[1].sample.data.disableSeatNums), ['217', '218']);
+
 console.log('ALL_USERSCRIPT_TESTS_OK');
