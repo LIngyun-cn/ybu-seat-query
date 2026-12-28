@@ -387,4 +387,54 @@ assert.equal(H.isAuthErrorMessage('登录态可能已过期（返回了 HTML）'
 assert.equal(H.isAuthErrorMessage('没有查到阅览室数据，请确认已登录或切到「演示预览」'), true);
 assert.equal(H.isAuthErrorMessage('接口请求失败（HTTP 500）'), false);
 
+// 14. 智能默认时段、扫描缓存序列化/校验与跨窗口差异检测
+assert.deepEqual(
+  { ...H.computeDefaultQueryRange(new Date(2026, 11, 28, 7, 10)) },
+  { queryFrom: '08:00', queryTo: '11:00' }
+);
+assert.deepEqual(
+  { ...H.computeDefaultQueryRange(new Date(2026, 11, 28, 15, 20)) },
+  { queryFrom: '15:30', queryTo: '18:30' }
+);
+assert.deepEqual(
+  { ...H.computeDefaultQueryRange(new Date(2026, 11, 28, 21, 40)) },
+  { queryFrom: '21:30', queryTo: '22:30' }
+);
+assert.equal(H.formatClockHHMM(new Date(2026, 11, 28, 9, 5).getTime()), '09:05');
+assert.equal(H.formatClockHHMM(0), '');
+
+const rawSampleRooms = [
+  {
+    id: 4906,
+    firstLevelName: '科技图书馆',
+    secondLevelName: '2F',
+    thirdLevelName: '智慧学习空间',
+    capacity: 256,
+    startSeatNum: 1,
+    reserveBeforeTime: '07:45',
+    status: 0,
+    seatSpecialTime: { monStartTime: '08:00', monEndTime: '22:30', monPauseTimes: [] },
+  },
+];
+const sampleOcc = { 4906: { occupied: { '001': [{ startMin: 480, endMin: 720 }] }, warnings: [] } };
+const cacheStr = H.serializeScanCache('98df8bfefd90a91e', '2026-12-28', rawSampleRooms, sampleOcc, 1798442400000);
+const restored = H.deserializeScanCache(cacheStr, '98df8bfefd90a91e', '2026-12-28');
+assert.ok(restored, '同日同 fidEnc 缓存应能正常恢复');
+assert.equal(restored.rooms.length, 1);
+assert.equal(restored.rooms[0].seatNumbers().length, 256);
+assert.ok(restored.rooms[0].selectUrl('2026-12-28').includes('id=4906'));
+assert.equal(restored.occupancyByRoom['4906'].occupied['001'][0].endMin, 720);
+assert.equal(H.deserializeScanCache(cacheStr, '98df8bfefd90a91e', '2026-12-29'), null);
+assert.equal(H.deserializeScanCache(cacheStr, 'other_fid', '2026-12-28'), null);
+assert.equal(H.deserializeScanCache('{not-json', '98df8bfefd90a91e', '2026-12-28'), null);
+
+const diffRes = H.diffOccupiedSeatSets(
+  { '001': [{ startMin: 480, endMin: 720 }], '002': [{ startMin: 540, endMin: 780 }] },
+  { '002': [{ startMin: 540, endMin: 780 }], '217': [{ startMin: 930, endMin: 1080 }] }
+);
+assert.equal(diffRes.fullDaySeatCount, 2);
+assert.equal(diffRes.windowSeatCount, 2);
+assert.deepEqual(toHostArray(diffRes.inWindowButNotFullDay), ['217']);
+assert.deepEqual(toHostArray(diffRes.inFullDayButNotWindow), ['001']);
+
 console.log('ALL_USERSCRIPT_TESTS_OK');

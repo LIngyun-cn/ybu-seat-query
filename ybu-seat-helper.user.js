@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         延边大学图书馆 · 超级查座助手
 // @namespace    https://office.chaoxing.com/
-// @version      0.5.2
+// @version      0.5.3
 // @description  在超星学习通延边大学图书馆座位预约页面内加载全屏 Web 应用前端：全馆 11 张 1:1 矢量座位图点选（2,275 座）、总览热力、跨楼层查空座、30分钟时间轴、最长空闲榜、收藏与接口自检，零跨域、免复制 Cookie。
 // @author       LIngyun-cn
 // @license      MIT
@@ -18,7 +18,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.5.2';
+  const SCRIPT_VERSION = '0.5.3';
   const DEFAULT_DEPT_ID_ENC = '98df8bfefd90a91e';
   const APP_ENTRY_URL = `https://office.chaoxing.com/front/third/apps/seat/index?fidEnc=${DEFAULT_DEPT_ID_ENC}#app`;
   const CHAOXING_LOGIN_BASE = 'https://passport2.chaoxing.com/login?newversion=true';
@@ -34,6 +34,9 @@
   const WEEKDAY_PREFIXES = ['mon', 'tues', 'wed', 'thur', 'fri', 'sat', 'sun'];
   const FAVORITES_KEY = 'ybu_seat_helper_favorites_v1';
   const PREFS_KEY = 'ybu_seat_helper_prefs_v2';
+  const UI_STATE_KEY = 'ybu_seat_helper_ui_state_v1';
+  const SCAN_CACHE_KEY = 'ybu_seat_helper_scan_cache_v1';
+  const CAPTURED_APIS_KEY = 'ybu_seat_helper_captured_apis_v1';
   const SENSITIVE_KEY_RE = /(uid|user|name|phone|mobile|student|card|token|cookie|enc|email|idcard)/i;
   const SAFE_NAME_KEYS = new Set([
     'firstLevelName',
@@ -1134,6 +1137,84 @@
     return obj;
   }
 
+  function computeDefaultQueryRange(nowDate = new Date()) {
+    const total = nowDate.getHours() * 60 + nowDate.getMinutes();
+    const rounded = Math.ceil(total / 30) * 30;
+    const startMin = Math.min(Math.max(rounded, 480), 1290); // 08:00..21:30
+    const endMin = Math.min(Math.max(startMin + 180, startMin + 30), 1350); // <= 22:30
+    return {
+      queryFrom: formatHHMM(startMin),
+      queryTo: formatHHMM(endMin),
+    };
+  }
+
+  function formatClockHHMM(tsMs) {
+    if (typeof tsMs !== 'number' || !Number.isFinite(tsMs) || tsMs <= 0) return '';
+    const d = new Date(tsMs);
+    if (Number.isNaN(d.getTime())) return '';
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+
+  function serializeScanCache(deptIdEnc, day, rawRoomItems, occupancyByRoom, savedAt = Date.now()) {
+    return JSON.stringify({
+      version: 1,
+      deptIdEnc: String(deptIdEnc || ''),
+      day: String(day || ''),
+      savedAt: Number(savedAt) || Date.now(),
+      rawRoomItems: Array.isArray(rawRoomItems) ? rawRoomItems : [],
+      occupancyByRoom: occupancyByRoom && typeof occupancyByRoom === 'object' ? occupancyByRoom : {},
+    });
+  }
+
+  function deserializeScanCache(rawJson, expectedDeptIdEnc, expectedDay) {
+    if (!rawJson || typeof rawJson !== 'string') return null;
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (
+        !parsed ||
+        parsed.version !== 1 ||
+        parsed.deptIdEnc !== expectedDeptIdEnc ||
+        parsed.day !== expectedDay ||
+        !Array.isArray(parsed.rawRoomItems) ||
+        !parsed.occupancyByRoom ||
+        typeof parsed.occupancyByRoom !== 'object' ||
+        Array.isArray(parsed.occupancyByRoom)
+      ) {
+        return null;
+      }
+      const rooms = parsed.rawRoomItems.map((item) => parseRoomItem(item, expectedDay, expectedDeptIdEnc));
+      return {
+        savedAt: Number(parsed.savedAt) || 0,
+        rawRoomItems: parsed.rawRoomItems,
+        rooms,
+        occupancyByRoom: parsed.occupancyByRoom,
+      };
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function diffOccupiedSeatSets(fullDayOccupied, windowOccupied) {
+    const fullSet = new Set(Object.keys(fullDayOccupied || {}));
+    const winSet = new Set(Object.keys(windowOccupied || {}));
+    const inWindowButNotFullDay = [];
+    const inFullDayButNotWindow = [];
+    for (const s of winSet) {
+      if (!fullSet.has(s)) inWindowButNotFullDay.push(s);
+    }
+    for (const s of fullSet) {
+      if (!winSet.has(s)) inFullDayButNotWindow.push(s);
+    }
+    inWindowButNotFullDay.sort();
+    inFullDayButNotWindow.sort();
+    return {
+      fullDaySeatCount: fullSet.size,
+      windowSeatCount: winSet.size,
+      inWindowButNotFullDay,
+      inFullDayButNotWindow,
+    };
+  }
+
   // Node 单元测试导出入口（不影响浏览器环境）
   if (typeof window === 'undefined') {
     globalThis.__YBU_SEAT_TEST_HOOKS__ = {
@@ -1141,6 +1222,11 @@
       CHAOXING_LOGIN_BASE,
       buildChaoxingLoginUrl,
       isAuthErrorMessage,
+      computeDefaultQueryRange,
+      formatClockHHMM,
+      serializeScanCache,
+      deserializeScanCache,
+      diffOccupiedSeatSets,
       parseHHMM,
       formatHHMM,
       formatDuration,
@@ -1245,12 +1331,187 @@
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // 被动同源接口记录器（只读记录 /data/apps/seat/，不改请求响应、不碰 Cookie）
-  // ---------------------------------------------------------------------------
-  const capturedRequests = [];
+  function isValidHHMM(str) {
+    if (typeof str !== 'string') return false;
+    try {
+      parseHHMM(str);
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
 
-  function recordCaptured(method, rawUrl, status, bodyText) {
+  function loadUiState(todayStr) {
+    const defRange = computeDefaultQueryRange();
+    const fallback = {
+      tab: 'overview',
+      queryFrom: defRange.queryFrom,
+      queryTo: defRange.queryTo,
+      building: '',
+      floor: '',
+      keyword: '',
+      roomFilterId: '',
+      mapRoomId: '4908',
+      mapZoom: 1,
+      mapOnlyFree: false,
+      seatStatusFilter: 'free',
+      favOnly: false,
+      sortBy: 'longest',
+      viewMode: 'cards',
+      longAfter: '',
+      longMinHours: 2,
+    };
+    try {
+      const raw = window.localStorage.getItem(UI_STATE_KEY);
+      if (!raw) return fallback;
+      const p = JSON.parse(raw);
+      if (!p || typeof p !== 'object') return fallback;
+      const validTabs = new Set(['overview', 'map', 'seats', 'longest', 'tools']);
+      const sameDay = p.savedDay === todayStr;
+      return {
+        tab: validTabs.has(p.tab) ? p.tab : fallback.tab,
+        queryFrom: sameDay && isValidHHMM(p.queryFrom) ? p.queryFrom : fallback.queryFrom,
+        queryTo: sameDay && isValidHHMM(p.queryTo) ? p.queryTo : fallback.queryTo,
+        building: typeof p.building === 'string' ? p.building : '',
+        floor: typeof p.floor === 'string' ? p.floor : '',
+        keyword: typeof p.keyword === 'string' ? p.keyword : '',
+        roomFilterId: p.roomFilterId !== undefined && p.roomFilterId !== null ? String(p.roomFilterId) : '',
+        mapRoomId: p.mapRoomId ? String(p.mapRoomId) : fallback.mapRoomId,
+        mapZoom: typeof p.mapZoom === 'number' && p.mapZoom >= 0.65 && p.mapZoom <= 1.6 ? p.mapZoom : 1,
+        mapOnlyFree: Boolean(p.mapOnlyFree),
+        seatStatusFilter: ['free', 'all', 'busy'].includes(p.seatStatusFilter) ? p.seatStatusFilter : 'free',
+        favOnly: Boolean(p.favOnly),
+        sortBy: p.sortBy === 'seat' ? 'seat' : 'longest',
+        viewMode: p.viewMode === 'grid' ? 'grid' : 'cards',
+        longAfter: p.longAfter === '__NOW__' || isValidHHMM(p.longAfter) ? p.longAfter : '',
+        longMinHours: [1, 2, 3, 4, 6].includes(Number(p.longMinHours)) ? Number(p.longMinHours) : 2,
+      };
+    } catch (_err) {
+      return fallback;
+    }
+  }
+
+  function saveUiState() {
+    try {
+      window.localStorage.setItem(
+        UI_STATE_KEY,
+        JSON.stringify({
+          savedDay: state.day,
+          tab: state.tab,
+          queryFrom: state.queryFrom,
+          queryTo: state.queryTo,
+          building: state.building,
+          floor: state.floor,
+          keyword: state.keyword,
+          roomFilterId: state.roomFilterId,
+          mapRoomId: state.mapRoomId,
+          mapZoom: state.mapZoom,
+          mapOnlyFree: state.mapOnlyFree,
+          seatStatusFilter: state.seatStatusFilter,
+          favOnly: state.favOnly,
+          sortBy: state.sortBy,
+          viewMode: state.viewMode,
+          longAfter: state.longAfter,
+          longMinHours: state.longMinHours,
+        })
+      );
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  function clearUiState() {
+    try {
+      window.localStorage.removeItem(UI_STATE_KEY);
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  function loadScanCache(deptIdEnc, day) {
+    try {
+      const raw = window.localStorage.getItem(SCAN_CACHE_KEY);
+      return deserializeScanCache(raw, deptIdEnc, day);
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function saveScanCache() {
+    try {
+      const dayCache = state.occupancyByDay[state.day] || {};
+      const payload = serializeScanCache(
+        state.deptIdEnc,
+        state.day,
+        state.rawRoomItems,
+        dayCache,
+        state.lastScanAt || Date.now()
+      );
+      window.localStorage.setItem(SCAN_CACHE_KEY, payload);
+    } catch (_err) {
+      // ignore quota errors
+    }
+  }
+
+  function clearScanCache() {
+    try {
+      window.localStorage.removeItem(SCAN_CACHE_KEY);
+    } catch (_err) {
+      // ignore
+    }
+  }
+
+  function loadCapturedApis() {
+    try {
+      const raw = window.localStorage.getItem(CAPTURED_APIS_KEY);
+      if (!raw) return [];
+      const arr = JSON.parse(raw);
+      return Array.isArray(arr) ? arr.slice(0, 25) : [];
+    } catch (_err) {
+      return [];
+    }
+  }
+
+  function saveCapturedApis(list) {
+    try {
+      window.localStorage.setItem(CAPTURED_APIS_KEY, JSON.stringify((list || []).slice(0, 25)));
+    } catch (_err) {
+      // ignore quota errors
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 被动同源接口记录器（只读记录 /data/apps/seat/，跨页签持久化、不改请求响应、不碰 Cookie）
+  // ---------------------------------------------------------------------------
+  let capturedRequests = loadCapturedApis();
+
+  function sanitizeReqBody(reqBodyText) {
+    if (!reqBodyText || typeof reqBodyText !== 'string') return '';
+    const trimmed = reqBodyText.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('{')) {
+      try {
+        return sanitizeForProbe(JSON.parse(trimmed));
+      } catch (_err) {
+        return '<non-json>';
+      }
+    }
+    if (trimmed.includes('=')) {
+      const params = new URLSearchParams(trimmed);
+      const out = {};
+      for (const [k, v] of params.entries()) {
+        if (!SAFE_NAME_KEYS.has(k) && SENSITIVE_KEY_RE.test(k)) {
+          out[k] = '<redacted>';
+        } else {
+          out[k] = v;
+        }
+      }
+      return out;
+    }
+    return trimmed.slice(0, 200);
+  }
+
+  function recordCaptured(method, rawUrl, status, bodyText, reqBodyText = '') {
     try {
       const urlObj = new URL(rawUrl, window.location.origin);
       if (urlObj.origin !== window.location.origin) return;
@@ -1266,23 +1527,40 @@
       const queryStr = safeParams.toString();
       const entry = {
         time: new Date().toTimeString().slice(0, 8),
+        pagePath: window.location.pathname,
         method: String(method || 'GET').toUpperCase(),
         url: queryStr ? `${urlObj.pathname}?${queryStr}` : urlObj.pathname,
         status,
+        reqBody: sanitizeReqBody(reqBodyText),
+        dataKeys: [],
         sample: null,
       };
       if (bodyText && bodyText.trim().startsWith('{')) {
         try {
-          entry.sample = sanitizeForProbe(JSON.parse(bodyText));
+          const parsedJson = JSON.parse(bodyText);
+          if (parsedJson && parsedJson.data && typeof parsedJson.data === 'object' && !Array.isArray(parsedJson.data)) {
+            entry.dataKeys = Object.keys(parsedJson.data);
+          }
+          entry.sample = sanitizeForProbe(parsedJson);
         } catch (_err) {
           entry.sample = '<non-json>';
         }
       }
-      capturedRequests.unshift(entry);
-      if (capturedRequests.length > MAX_CAPTURED) capturedRequests.length = MAX_CAPTURED;
+      const latest = loadCapturedApis();
+      latest.unshift(entry);
+      if (latest.length > 25) latest.length = 25;
+      capturedRequests = latest;
+      saveCapturedApis(capturedRequests);
     } catch (_err) {
       // ignore
     }
+  }
+
+  function bodyArgToString(body) {
+    if (!body) return '';
+    if (typeof body === 'string') return body;
+    if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) return body.toString();
+    return '';
   }
 
   function installPassiveSniffer() {
@@ -1293,6 +1571,7 @@
         const init = args[1] || {};
         const rawUrl = typeof input === 'string' ? input : (input && input.url) || '';
         const method = init.method || (input && input.method) || 'GET';
+        const reqBodyText = bodyArgToString(init.body);
         const promise = origFetch.apply(this, args);
         if (rawUrl && String(rawUrl).includes('/data/apps/seat/')) {
           promise
@@ -1301,7 +1580,7 @@
                 res
                   .clone()
                   .text()
-                  .then((text) => recordCaptured(method, rawUrl, res.status, text))
+                  .then((text) => recordCaptured(method, rawUrl, res.status, text, reqBodyText))
                   .catch(() => {});
               } catch (_err) {
                 // ignore
@@ -1323,10 +1602,11 @@
       };
       window.XMLHttpRequest.prototype.send = function (...args) {
         if (this.__ybuUrl && String(this.__ybuUrl).includes('/data/apps/seat/')) {
+          const reqBodyText = bodyArgToString(args[0]);
           this.addEventListener('load', () => {
             try {
               const text = typeof this.responseText === 'string' ? this.responseText : '';
-              recordCaptured(this.__ybuMethod, this.__ybuUrl, this.status, text);
+              recordCaptured(this.__ybuMethod, this.__ybuUrl, this.status, text, reqBodyText);
             } catch (_err) {
               // ignore
             }
@@ -1343,39 +1623,46 @@
   // 状态与同源 API
   // ---------------------------------------------------------------------------
   const prefs = loadPrefs();
+  const initialDeptIdEnc = detectDeptIdEnc();
+  const initialDay = getTodayLocalStr();
+  const savedUi = loadUiState(initialDay);
+  const initialCache = loadScanCache(initialDeptIdEnc, initialDay);
   const state = {
-    deptIdEnc: detectDeptIdEnc(),
-    day: getTodayLocalStr(),
+    deptIdEnc: initialDeptIdEnc,
+    day: initialDay,
     demoMode: false,
     open: false,
-    tab: 'overview',
+    tab: savedUi.tab,
     theme: prefs.theme,
     autoOpen: prefs.autoOpen,
-    queryFrom: '09:00',
-    queryTo: '12:00',
-    building: '',
-    floor: '',
-    keyword: '',
-    roomFilterId: '',
-    mapRoomId: '4908',
-    mapZoom: 1,
-    mapOnlyFree: false,
+    queryFrom: savedUi.queryFrom,
+    queryTo: savedUi.queryTo,
+    building: savedUi.building,
+    floor: savedUi.floor,
+    keyword: savedUi.keyword,
+    roomFilterId: savedUi.roomFilterId,
+    mapRoomId: savedUi.mapRoomId,
+    mapZoom: savedUi.mapZoom,
+    mapOnlyFree: savedUi.mapOnlyFree,
     mapSearch: '',
     mapSelectedSeat: '',
     seatSearch: '',
-    seatStatusFilter: 'free', // 'free' | 'all' | 'busy'
-    favOnly: false,
-    sortBy: 'longest',
-    viewMode: 'cards', // 'cards' | 'grid'
+    seatStatusFilter: savedUi.seatStatusFilter, // 'free' | 'all' | 'busy'
+    favOnly: savedUi.favOnly,
+    sortBy: savedUi.sortBy,
+    viewMode: savedUi.viewMode, // 'cards' | 'grid'
     selectedSeatKey: '',
-    longAfter: '',
-    longMinHours: 2,
-    rooms: [],
-    roomsLoadedForKey: '',
-    occupancyByDay: {}, // real: { [day]: { [roomId]: { occupied, warnings } } }
+    longAfter: savedUi.longAfter,
+    longMinHours: savedUi.longMinHours,
+    rawRoomItems: initialCache ? initialCache.rawRoomItems : [],
+    rooms: initialCache ? initialCache.rooms : [],
+    roomsLoadedForKey: initialCache && initialCache.rooms.length > 0 ? `${initialDeptIdEnc}:${initialDay}` : '',
+    occupancyByDay: initialCache ? { [initialDay]: initialCache.occupancyByRoom } : {}, // real: { [day]: { [roomId]: { occupied, warnings } } }
+    lastScanAt: initialCache ? initialCache.savedAt : 0,
     demoRooms: [],
     demoOccupancy: {},
-    hasScannedDay: {},
+    hasScannedDay:
+      initialCache && Object.keys(initialCache.occupancyByRoom).length > 0 ? { [initialDay]: true } : {},
     lastWarnings: [],
     favorites: loadFavorites(),
     scanning: false,
@@ -1455,6 +1742,7 @@
       deptIdEnc: state.deptIdEnc,
     });
     const list = (raw && raw.data && raw.data.seatRoomList) || [];
+    state.rawRoomItems = list;
     state.rooms = list.map((item) => parseRoomItem(item, state.day, state.deptIdEnc));
     state.roomsLoadedForKey = key;
     return state.rooms;
@@ -1578,7 +1866,7 @@
           }
         } catch (err) {
           warnings.push(`[${room.id} ${room.fullName}] 拉取失败：${err.message || err}`);
-          dayCache[room.id] = { occupied: {}, warnings: [] };
+          delete dayCache[room.id];
         }
         done += 1;
         updateProgress(done, total, room.fullName);
@@ -1589,7 +1877,13 @@
     for (let i = 0; i < concurrency; i += 1) workers.push(worker());
     await Promise.all(workers);
     state.lastWarnings = warnings;
-    if (!state.cancelScan) state.hasScannedDay[state.day] = true;
+    if (Object.keys(dayCache).length > 0) {
+      state.lastScanAt = Date.now();
+      saveScanCache();
+    }
+    if (!state.cancelScan && Object.keys(dayCache).length > 0) {
+      state.hasScannedDay[state.day] = true;
+    }
     return { cancelled: state.cancelScan, warnings };
   }
 
@@ -2230,6 +2524,7 @@
           </div>
           <div class="top-actions">
             <input class="date-input" id="dayInput" type="date" />
+            <span class="meta" id="cacheTimeBadge" style="display:none;white-space:nowrap;"></span>
             <button class="btn btn-primary" id="globalScanBtn">扫描全馆</button>
             <button class="btn btn-ghost btn-sm" id="themeBtn">${state.theme === 'dark' ? '浅色' : '深色'}</button>
             <button class="btn btn-ghost btn-sm" id="exitAppBtn">切回原版</button>
@@ -2281,6 +2576,7 @@
   const progressStrip = $('#progressStrip');
   const progressFill = $('#progressFill');
   const progressText = $('#progressText');
+  const cacheTimeBadge = $('#cacheTimeBadge');
   const globalScanBtn = $('#globalScanBtn');
   const modeLiveBtn = $('#modeLiveBtn');
   const modeDemoBtn = $('#modeDemoBtn');
@@ -2310,6 +2606,18 @@
     }
   }
 
+  function updateCacheBadge() {
+    if (!state.demoMode && state.lastScanAt > 0 && state.hasScannedDay[state.day]) {
+      const hhmm = formatClockHHMM(state.lastScanAt);
+      cacheTimeBadge.textContent = hhmm ? `缓存 ${hhmm}` : '已缓存';
+      cacheTimeBadge.style.display = 'inline';
+      globalScanBtn.textContent = '刷新全馆';
+    } else {
+      cacheTimeBadge.style.display = 'none';
+      globalScanBtn.textContent = '扫描全馆';
+    }
+  }
+
   function setDemoMode(enabled) {
     state.demoMode = enabled;
     modeLiveBtn.classList.toggle('active', !enabled);
@@ -2317,6 +2625,7 @@
     state.selectedSeatKey = '';
     state.roomFilterId = '';
     state.lastError = '';
+    updateCacheBadge();
     if (enabled) {
       ensureDemoLoaded();
       state.lastWarnings = [];
@@ -2666,26 +2975,32 @@
     bindCommonNotices();
     $('#ovFrom').addEventListener('change', (e) => {
       state.queryFrom = e.target.value;
+      saveUiState();
       renderOverview();
     });
     $('#ovTo').addEventListener('change', (e) => {
       state.queryTo = e.target.value;
+      saveUiState();
       renderOverview();
     });
     $('#ovBuilding').addEventListener('change', (e) => {
       state.building = e.target.value;
+      saveUiState();
       renderOverview();
     });
     $('#ovFloor').addEventListener('change', (e) => {
       state.floor = e.target.value;
+      saveUiState();
       renderOverview();
     });
     $('#ovKeyword').addEventListener('input', (e) => {
       state.keyword = e.target.value;
+      saveUiState();
     });
     $('#ovGoBtn').addEventListener('click', async () => {
       state.keyword = $('#ovKeyword').value;
       state.roomFilterId = '';
+      saveUiState();
       if (getActiveRooms().length === 0 || (!state.demoMode && !state.hasScannedDay[state.day])) {
         await triggerScan(false);
       }
@@ -2704,6 +3019,7 @@
           state.queryFrom = pf;
           state.queryTo = pt;
         }
+        saveUiState();
         renderOverview();
       });
     });
@@ -2711,12 +3027,14 @@
       btn.addEventListener('click', () => {
         state.mapRoomId = btn.getAttribute('data-open-map') || '4908';
         state.mapSelectedSeat = '';
+        saveUiState();
         switchTab('map');
       });
     });
     viewRoot.querySelectorAll('[data-goto-room]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         state.roomFilterId = btn.getAttribute('data-goto-room') || '';
+        saveUiState();
         if (!state.demoMode && !isRoomScanned(Number(state.roomFilterId))) {
           const target = getActiveRooms().filter((r) => String(r.id) === state.roomFilterId);
           if (target.length) await runScanWithUi(target, false);
@@ -3002,18 +3320,22 @@
     if (scanBtn) scanBtn.addEventListener('click', () => triggerScan(false));
     $('#sRoom').addEventListener('change', (e) => {
       state.roomFilterId = e.target.value;
+      saveUiState();
       renderSeatsView();
     });
     $('#sFrom').addEventListener('change', (e) => {
       state.queryFrom = e.target.value;
+      saveUiState();
       renderSeatsView();
     });
     $('#sTo').addEventListener('change', (e) => {
       state.queryTo = e.target.value;
+      saveUiState();
       renderSeatsView();
     });
     $('#sStatusFilter').addEventListener('change', (e) => {
       state.seatStatusFilter = e.target.value;
+      saveUiState();
       renderSeatsView();
     });
     $('#sSeatSearch').addEventListener('input', (e) => {
@@ -3022,15 +3344,18 @@
     });
     $('#sSort').addEventListener('change', (e) => {
       state.sortBy = e.target.value;
+      saveUiState();
       renderSeatsView();
     });
     $('#sFavOnly').addEventListener('change', (e) => {
       state.favOnly = e.target.checked;
+      saveUiState();
       renderSeatsView();
     });
     viewRoot.querySelectorAll('[data-vmode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.viewMode = btn.getAttribute('data-vmode');
+        saveUiState();
         renderSeatsView();
       });
     });
@@ -3172,18 +3497,22 @@
     if (scanBtn) scanBtn.addEventListener('click', () => triggerScan(false));
     $('#lAfter').addEventListener('change', (e) => {
       state.longAfter = e.target.value;
+      saveUiState();
       renderLongestView();
     });
     $('#lMinHours').addEventListener('change', (e) => {
       state.longMinHours = Number(e.target.value);
+      saveUiState();
       renderLongestView();
     });
     $('#lBuilding').addEventListener('change', (e) => {
       state.building = e.target.value;
+      saveUiState();
       renderLongestView();
     });
     $('#lFloor').addEventListener('change', (e) => {
       state.floor = e.target.value;
+      saveUiState();
       renderLongestView();
     });
   }
@@ -3248,6 +3577,7 @@
         </div>`
       : `<div class="empty">还没有收藏座位。在「空位明细」或「最长空闲榜」里点 ☆ 即可收藏常用座位。</div>`;
 
+    capturedRequests = loadCapturedApis();
     const probeText = state.lastProbeText || buildProbeReportText(null);
 
     viewRoot.innerHTML = `
@@ -3272,6 +3602,7 @@
             <span class="meta">iPhone Safari 添加主屏幕专用直达链接：</span>
             <code style="font-size:11px;padding:3px 7px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);word-break:break-all;">${escapeHtml(APP_ENTRY_URL)}</code>
             <button class="btn btn-ghost btn-sm" id="copyEntryUrlBtn">复制链接</button>
+            <button class="btn btn-ghost btn-sm" id="clearCacheBtn">清除本地缓存</button>
           </div>
         </div>
       </section>
@@ -3284,7 +3615,7 @@
             <button class="btn btn-ghost btn-sm" id="probeCopyBtn">复制脱敏报告</button>
           </div>
         </div>
-        <div class="meta">已自动被动记录 <strong>${capturedRequests.length}</strong> 条 /data/apps/seat/ 请求。敏感个人信息与凭证均已自动脱敏。</div>
+        <div class="meta">已自动被动记录 <strong>${capturedRequests.length}</strong> 条 /data/apps/seat/ 请求（跨页签持久化；打开官方选座页后切回本页即可看到）。敏感个人信息与凭证均已自动脱敏。</div>
         <pre class="probe-pre" id="probePre">${escapeHtml(probeText)}</pre>
       </section>
     `;
@@ -3302,26 +3633,50 @@
       savePrefs({ theme: state.theme, autoOpen: state.autoOpen });
     });
     $('#copyEntryUrlBtn').addEventListener('click', () => copyText(APP_ENTRY_URL, $('#copyEntryUrlBtn'), '复制链接'));
+    $('#clearCacheBtn').addEventListener('click', () => {
+      clearScanCache();
+      clearUiState();
+      state.occupancyByDay = {};
+      state.hasScannedDay = {};
+      state.lastScanAt = 0;
+      const def = computeDefaultQueryRange();
+      state.queryFrom = def.queryFrom;
+      state.queryTo = def.queryTo;
+      updateCacheBadge();
+      renderToolsView();
+    });
     $('#probeCopyBtn').addEventListener('click', () =>
       copyText(state.lastProbeText || buildProbeReportText(null), $('#probeCopyBtn'), '复制脱敏报告')
     );
     $('#probeRunBtn').addEventListener('click', async () => {
       const pre = $('#probePre');
-      pre.textContent = '正在检测 room/list 与 getusedseatnums（房间 4906）...';
+      pre.textContent = '正在检测 room/list 与 getusedseatnums（房间 4906 全天 vs 当前时段对比）...';
       try {
+        capturedRequests = loadCapturedApis();
         const rooms = await fetchRooms(true);
         const room4906 = rooms.find((r) => r.id === 4906) || null;
         const usedRaw = await fetchRoomFullDayOccupancyRaw(room4906, state.day);
-        const parsed = parseUsedTimesPayload(usedRaw);
+        const parsed = parseUsedTimesPayload(usedRaw, room4906 ? room4906.seatPadWidth : 3);
         const seatCount = Object.keys(parsed.occupied).length;
         const intervalCount = Object.values(parsed.occupied).reduce((a, b) => a + b.length, 0);
+        const allSeatNums = room4906 ? room4906.seatNumbers() : [];
+        const unoccupiedSeatsSample = allSeatNums.filter((s) => !parsed.occupied[s]).slice(0, 30);
+
+        const winRaw = await fetchRoomUsedSeatsRaw(4906, state.day, state.queryFrom, state.queryTo);
+        const winParsed = parseUsedTimesPayload(winRaw, room4906 ? room4906.seatPadWidth : 3);
+        const windowDiff = diffOccupiedSeatSets(parsed.occupied, winParsed.occupied);
+        capturedRequests = loadCapturedApis();
+
         const text = buildProbeReportText({
           roomListCount: rooms.length,
           roomId: 4906,
           endpoint: 'POST /data/apps/seat/getusedseatnums',
+          queryWindow: `${state.queryFrom}-${state.queryTo}`,
           parsedOccupiedSeatCount: seatCount,
           parsedIntervalCount: intervalCount,
-          warnings: parsed.warnings,
+          unoccupiedSeatsSample,
+          windowDiff,
+          warnings: parsed.warnings.concat(winParsed.warnings),
           usedSeatsSample: sanitizeForProbe(usedRaw),
         });
         state.lastProbeText = text;
@@ -3726,15 +4081,18 @@
       mRoom.addEventListener('change', (e) => {
         state.mapRoomId = e.target.value;
         state.mapSelectedSeat = '';
+        saveUiState();
         renderMapView(false);
       });
     }
     $('#mFrom').addEventListener('change', (e) => {
       state.queryFrom = e.target.value;
+      saveUiState();
       renderMapView(true);
     });
     $('#mTo').addEventListener('change', (e) => {
       state.queryTo = e.target.value;
+      saveUiState();
       renderMapView(true);
     });
     $('#mSearch').addEventListener('input', (e) => {
@@ -3747,18 +4105,22 @@
     });
     $('#mOnlyFree').addEventListener('change', (e) => {
       state.mapOnlyFree = e.target.checked;
+      saveUiState();
       renderMapView(true);
     });
     $('#mZoomOut').addEventListener('click', () => {
       state.mapZoom = Math.max(0.65, Math.round((state.mapZoom - 0.15) * 100) / 100);
+      saveUiState();
       renderMapView(true);
     });
     $('#mZoomIn').addEventListener('click', () => {
       state.mapZoom = Math.min(1.6, Math.round((state.mapZoom + 0.15) * 100) / 100);
+      saveUiState();
       renderMapView(true);
     });
     $('#mZoomReset').addEventListener('click', () => {
       state.mapZoom = 1;
+      saveUiState();
       renderMapView(false);
     });
     const scanOneBtn = viewRoot.querySelector('#mScanOneBtn');
@@ -3789,6 +4151,7 @@
   }
 
   function renderCurrentView() {
+    updateCacheBadge();
     shadow.querySelectorAll('.tab').forEach((el) => {
       el.classList.toggle('active', el.getAttribute('data-tab') === state.tab);
     });
@@ -3801,6 +4164,7 @@
 
   function switchTab(name) {
     state.tab = name;
+    saveUiState();
     renderCurrentView();
     $('#mainScroll').scrollTop = 0;
   }
@@ -3869,13 +4233,64 @@
     if (!dayInput.value) return;
     state.day = dayInput.value;
     state.selectedSeatKey = '';
+    saveUiState();
     if (state.demoMode) {
       const ds = createDemoDataset(state.day, state.deptIdEnc);
       state.demoRooms = ds.rooms;
       state.demoOccupancy = ds.occupancy;
       renderCurrentView();
     } else {
-      loadRoomsIfNeededAndRender();
+      const cached = loadScanCache(state.deptIdEnc, state.day);
+      if (cached) {
+        state.rawRoomItems = cached.rawRoomItems;
+        state.rooms = cached.rooms;
+        state.roomsLoadedForKey = cached.rooms.length > 0 ? `${state.deptIdEnc}:${state.day}` : '';
+        state.occupancyByDay[state.day] = cached.occupancyByRoom;
+        state.hasScannedDay[state.day] = Object.keys(cached.occupancyByRoom).length > 0;
+        state.lastScanAt = cached.savedAt;
+        renderCurrentView();
+      } else {
+        state.lastScanAt = 0;
+        loadRoomsIfNeededAndRender();
+      }
+    }
+  });
+  window.addEventListener('storage', (e) => {
+    if (!e) return;
+    if (e.key === SCAN_CACHE_KEY) {
+      const cached = deserializeScanCache(e.newValue, state.deptIdEnc, state.day);
+      if (cached) {
+        state.rawRoomItems = cached.rawRoomItems;
+        state.rooms = cached.rooms;
+        state.roomsLoadedForKey = cached.rooms.length > 0 ? `${state.deptIdEnc}:${state.day}` : '';
+        state.occupancyByDay[state.day] = cached.occupancyByRoom;
+        state.hasScannedDay[state.day] = Object.keys(cached.occupancyByRoom).length > 0;
+        state.lastScanAt = cached.savedAt;
+        if (state.open && !state.demoMode) renderCurrentView();
+      }
+    } else if (e.key === UI_STATE_KEY) {
+      const synced = loadUiState(state.day);
+      state.queryFrom = synced.queryFrom;
+      state.queryTo = synced.queryTo;
+      state.building = synced.building;
+      state.floor = synced.floor;
+      state.keyword = synced.keyword;
+      state.roomFilterId = synced.roomFilterId;
+      state.mapRoomId = synced.mapRoomId;
+      state.mapZoom = synced.mapZoom;
+      state.mapOnlyFree = synced.mapOnlyFree;
+      state.seatStatusFilter = synced.seatStatusFilter;
+      state.favOnly = synced.favOnly;
+      state.sortBy = synced.sortBy;
+      state.viewMode = synced.viewMode;
+      state.longAfter = synced.longAfter;
+      state.longMinHours = synced.longMinHours;
+      if (state.open) renderCurrentView();
+    } else if (e.key === FAVORITES_KEY) {
+      state.favorites = loadFavorites();
+      if (state.open) renderCurrentView();
+    } else if (e.key === CAPTURED_APIS_KEY) {
+      capturedRequests = loadCapturedApis();
     }
   });
   shadow.querySelectorAll('.tab').forEach((el) => {
