@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         延边大学图书馆 · 超级查座助手
 // @namespace    https://office.chaoxing.com/
-// @version      0.6.0
+// @version      0.7.0
 // @description  在超星学习通延边大学图书馆座位预约页面内加载全屏 Web 应用前端：全馆 11 张 1:1 矢量座位图点选（2,275 座）、总览热力、跨楼层查空座、30分钟时间轴、最长空闲榜、收藏与接口自检，零跨域、免复制 Cookie。
 // @author       LIngyun-cn
 // @license      MIT
@@ -18,7 +18,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.6.0';
+  const SCRIPT_VERSION = '0.7.0';
   const DEFAULT_DEPT_ID_ENC = '98df8bfefd90a91e';
   const APP_ENTRY_URL = `https://office.chaoxing.com/front/third/apps/seat/index?fidEnc=${DEFAULT_DEPT_ID_ENC}#app`;
   const CHAOXING_LOGIN_BASE = 'https://passport2.chaoxing.com/login?newversion=true';
@@ -1301,6 +1301,354 @@
     return out;
   }
 
+  function planSeatSchedules(roomAvailsList, queryStart, queryEnd, options = {}) {
+    if (!Array.isArray(roomAvailsList) || roomAvailsList.length === 0 || queryEnd <= queryStart) {
+      return { fullMatchCount: 0, totalQueryMin: Math.max(0, queryEnd - queryStart), plans: [] };
+    }
+    const maxSwitches = Math.min(3, Math.max(1, Number(options.maxSwitches) || 2));
+    const maxSegments = maxSwitches + 1;
+    const totalQueryMin = queryEnd - queryStart;
+    const rawMinSeg = Number(options.minSegmentMin);
+    const minSegCfg = Number.isFinite(rawMinSeg) && rawMinSeg > 0 ? Math.min(Math.max(rawMinSeg, 30), 240) : 60;
+    const effMinSeg = Math.min(minSegCfg, totalQueryMin);
+    const scopeMode = ['same_room', 'prefer_same_room', 'any'].includes(options.scopeMode)
+      ? options.scopeMode
+      : 'prefer_same_room';
+    const maxPlans = Math.min(10, Math.max(1, Number(options.maxPlans) || 5));
+    const favSet = options.favorites instanceof Set
+      ? options.favorites
+      : new Set(Array.isArray(options.favorites) ? options.favorites : []);
+
+    // Build 30-min discrete grid covering [queryStart, queryEnd]
+    const grid = [queryStart];
+    for (let t = queryStart + 30; t < queryEnd; t += 30) grid.push(t);
+    if (grid[grid.length - 1] !== queryEnd) grid.push(queryEnd);
+    const M = grid.length - 1;
+
+    // Flatten valid non-disabled seats & count full-duration matches
+    let fullMatchCount = 0;
+    const roomEntries = [];
+    for (const avails of roomAvailsList) {
+      if (!Array.isArray(avails) || avails.length === 0) continue;
+      const valid = [];
+      for (const s of avails) {
+        if (!s || s.disabled || !Array.isArray(s.free) || s.free.length === 0) continue;
+        if (coveringFreeInterval(s.free, queryStart, queryEnd)) fullMatchCount += 1;
+        valid.push(s);
+      }
+      if (valid.length > 0) {
+        roomEntries.push({ room: valid[0].room, seats: valid });
+      }
+    }
+
+    const TRANSFER_RANK = {
+      same_room: 0,
+      same_floor: 1,
+      same_building: 2,
+      cross_building: 3,
+    };
+
+    const isBetterDp = (cand, cur) => {
+      if (!cur) return true;
+      if (cand.coveredMin !== cur.coveredMin) return cand.coveredMin > cur.coveredMin;
+      if (cand.minSegMin !== cur.minSegMin) return cand.minSegMin > cur.minSegMin;
+      if (cand.bufferMin !== cur.bufferMin) return cand.bufferMin > cur.bufferMin;
+      return cand.favCount > cur.favCount;
+    };
+
+    const isBetterFinal = (cand, cur) => {
+      if (!cur) return true;
+      if (cand.coveredMin !== cur.coveredMin) return cand.coveredMin > cur.coveredMin;
+      if (cand.segments.length !== cur.segments.length) return cand.segments.length < cur.segments.length;
+      if (cand.minSegMin !== cur.minSegMin) return cand.minSegMin > cur.minSegMin;
+      if (cand.bufferMin !== cur.bufferMin) return cand.bufferMin > cur.bufferMin;
+      return cand.favCount > cur.favCount;
+    };
+
+    const finalizePlan = (dpState) => {
+      const segs = dpState.segments.map((s) => ({
+        room: s.room,
+        seatNum: s.seatNum,
+        key: s.key,
+        startMin: s.startMin,
+        endMin: s.endMin,
+        durationMin: s.durationMin,
+        freeInterval: s.freeInterval,
+        overlapWithNextMin: 0,
+      }));
+      for (let idx = 0; idx < segs.length - 1; idx += 1) {
+        const cur = segs[idx];
+        const nxt = segs[idx + 1];
+        if (cur.endMin === nxt.startMin && cur.freeInterval && nxt.freeInterval) {
+          cur.overlapWithNextMin = Math.min(
+            Math.max(0, cur.freeInterval.endMin - cur.endMin),
+            Math.max(0, nxt.startMin - nxt.freeInterval.startMin)
+          );
+        }
+      }
+      const gaps = [];
+      let cursor = queryStart;
+      for (const s of segs) {
+        if (s.startMin > cursor) gaps.push({ startMin: cursor, endMin: s.startMin });
+        if (s.endMin > cursor) cursor = s.endMin;
+      }
+      if (cursor < queryEnd) gaps.push({ startMin: cursor, endMin: queryEnd });
+
+      const roomIds = new Set(segs.map((s) => s.room.id));
+      const floorKeys = new Set(segs.map((s) => `${s.room.building}|${s.room.floor}`));
+      const buildings = new Set(segs.map((s) => s.room.building));
+      let transferLevel = 'cross_building';
+      if (roomIds.size <= 1) transferLevel = 'same_room';
+      else if (floorKeys.size <= 1) transferLevel = 'same_floor';
+      else if (buildings.size <= 1) transferLevel = 'same_building';
+
+      const coveredMin = dpState.coveredMin;
+      return {
+        segments: segs,
+        gaps,
+        coveredMin,
+        totalQueryMin,
+        coverageRate: Math.round((coveredMin / totalQueryMin) * 100),
+        isFullCoverage: coveredMin >= totalQueryMin,
+        switches: Math.max(0, segs.length - 1),
+        minSegMin: Number.isFinite(dpState.minSegMin) ? dpState.minSegMin : 0,
+        bufferMin: dpState.bufferMin,
+        favCount: dpState.favCount,
+        transferLevel,
+        transferRank: TRANSFER_RANK[transferLevel],
+        signature: segs.map((s) => `${s.room.id}:${s.seatNum}:${s.startMin}-${s.endMin}`).join('|'),
+      };
+    };
+
+    const solvePool = (seatPool, excludeKeys) => {
+      if (!seatPool || seatPool.length === 0) return null;
+      const filteredPool = [];
+      for (const s of seatPool) {
+        const key = `${s.room.id}:${s.seatNum}`;
+        if (excludeKeys && excludeKeys.has(key)) continue;
+        // Skip seats that cannot even cover effMinSeg within [queryStart, queryEnd]
+        const useful = [];
+        for (const iv of s.free) {
+          const cs = Math.max(iv.startMin, queryStart);
+          const ce = Math.min(iv.endMin, queryEnd);
+          if (ce - cs >= effMinSeg) useful.push(iv);
+        }
+        if (useful.length > 0) {
+          filteredPool.push({ seat: s, key, isFav: favSet.has(key), useful });
+        }
+      }
+      if (filteredPool.length === 0) return null;
+
+      // Precompute best seat for every valid (i, j)
+      const bestSeat = Array.from({ length: M }, () => new Array(M + 1).fill(null));
+      for (let i = 0; i < M; i += 1) {
+        const tS = grid[i];
+        for (let j = i + 1; j <= M; j += 1) {
+          const tE = grid[j];
+          if (tE - tS < effMinSeg) continue;
+          let best = null;
+          let bestScore = -1;
+          for (const item of filteredPool) {
+            let covIv = null;
+            for (const iv of item.useful) {
+              if (iv.startMin <= tS && iv.endMin >= tE) {
+                covIv = iv;
+                break;
+              }
+            }
+            if (!covIv) continue;
+            const score =
+              (item.isFav ? 120 : 0) +
+              Math.min(tS - covIv.startMin, 120) +
+              Math.min(covIv.endMin - tE, 120);
+            if (
+              !best ||
+              score > bestScore ||
+              (score === bestScore &&
+                (item.seat.room.id < best.seat.room.id ||
+                  (item.seat.room.id === best.seat.room.id &&
+                    item.seat.seatNum.localeCompare(best.seat.seatNum) < 0)))
+            ) {
+              best = { seat: item.seat, freeInterval: covIv, key: item.key, isFav: item.isFav };
+              bestScore = score;
+            }
+          }
+          bestSeat[i][j] = best;
+        }
+      }
+
+      // DP[k][j]: best schedule using exactly k segments ending at grid index <= j
+      const dp = Array.from({ length: maxSegments + 1 }, () => new Array(M + 1).fill(null));
+      dp[0][0] = { coveredMin: 0, minSegMin: Infinity, bufferMin: 0, favCount: 0, segments: [] };
+
+      for (let k = 0; k <= maxSegments; k += 1) {
+        for (let j = 1; j <= M; j += 1) {
+          // Skip transition (allow unavoidable gaps)
+          if (dp[k][j - 1] && isBetterDp(dp[k][j - 1], dp[k][j])) {
+            dp[k][j] = dp[k][j - 1];
+          }
+          if (k === 0) continue;
+          for (let i = 0; i < j; i += 1) {
+            const cand = bestSeat[i][j];
+            const prev = dp[k - 1][i];
+            if (!cand || !prev) continue;
+            const prevSeg = prev.segments.length > 0 ? prev.segments[prev.segments.length - 1] : null;
+            if (prevSeg && prevSeg.key === cand.key) continue;
+            const segDur = grid[j] - grid[i];
+            const handoffOverlap =
+              prevSeg && prevSeg.endMin === grid[i]
+                ? Math.min(
+                    Math.max(0, prevSeg.freeInterval.endMin - grid[i]),
+                    Math.max(0, grid[i] - cand.freeInterval.startMin)
+                  )
+                : 0;
+            const nextState = {
+              coveredMin: prev.coveredMin + segDur,
+              minSegMin: prev.segments.length === 0 ? segDur : Math.min(prev.minSegMin, segDur),
+              bufferMin: prev.bufferMin + handoffOverlap,
+              favCount: prev.favCount + (cand.isFav ? 1 : 0),
+              segments: prev.segments.concat({
+                room: cand.seat.room,
+                seatNum: cand.seat.seatNum,
+                key: cand.key,
+                startMin: grid[i],
+                endMin: grid[j],
+                durationMin: segDur,
+                freeInterval: cand.freeInterval,
+              }),
+            };
+            if (isBetterDp(nextState, dp[k][j])) {
+              dp[k][j] = nextState;
+            }
+          }
+        }
+      }
+
+      let bestFinal = null;
+      for (let k = 2; k <= maxSegments; k += 1) {
+        const st = dp[k][M];
+        if (st && st.coveredMin > 0 && isBetterFinal(st, bestFinal)) {
+          bestFinal = st;
+        }
+      }
+      if (!bestFinal && fullMatchCount === 0 && dp[1][M] && dp[1][M].coveredMin > 0) {
+        bestFinal = dp[1][M];
+      }
+      return bestFinal ? finalizePlan(bestFinal) : null;
+    };
+
+    const rawPlans = [];
+    const seenSig = new Set();
+    const collect = (plan) => {
+      if (!plan || plan.coveredMin <= 0 || seenSig.has(plan.signature)) return;
+      seenSig.add(plan.signature);
+      rawPlans.push(plan);
+    };
+
+    // 1. Always try per-room stitching (up to 2 diverse plans per room)
+    for (const entry of roomEntries) {
+      const excl = new Set();
+      for (let run = 0; run < 2; run += 1) {
+        const p = solvePool(entry.seats, excl);
+        if (!p) break;
+        collect(p);
+        excl.add(p.segments[0].key);
+      }
+    }
+
+    // 2. Cross-room pools when allowed
+    if (scopeMode !== 'same_room') {
+      const byFloor = new Map();
+      const byBuilding = new Map();
+      const allSeats = [];
+      for (const entry of roomEntries) {
+        const fKey = `${entry.room.building}|${entry.room.floor}`;
+        if (!byFloor.has(fKey)) byFloor.set(fKey, { rooms: 0, seats: [] });
+        byFloor.get(fKey).rooms += 1;
+        byFloor.get(fKey).seats.push(...entry.seats);
+
+        const bKey = entry.room.building || '';
+        if (!byBuilding.has(bKey)) byBuilding.set(bKey, { rooms: 0, seats: [] });
+        byBuilding.get(bKey).rooms += 1;
+        byBuilding.get(bKey).seats.push(...entry.seats);
+
+        allSeats.push(...entry.seats);
+      }
+
+      for (const grp of byFloor.values()) {
+        if (grp.rooms >= 2) collect(solvePool(grp.seats, new Set()));
+      }
+      for (const grp of byBuilding.values()) {
+        if (grp.rooms >= 2) collect(solvePool(grp.seats, new Set()));
+      }
+      if (roomEntries.length >= 2) {
+        const excl = new Set();
+        for (let run = 0; run < 3; run += 1) {
+          const p = solvePool(allSeats, excl);
+          if (!p) break;
+          collect(p);
+          excl.add(p.segments[0].key);
+        }
+      }
+    }
+
+    rawPlans.sort((a, b) => {
+      if (a.isFullCoverage !== b.isFullCoverage) return a.isFullCoverage ? -1 : 1;
+      if (b.coveredMin !== a.coveredMin) return b.coveredMin - a.coveredMin;
+      if (a.switches !== b.switches) return a.switches - b.switches;
+      if (a.transferRank !== b.transferRank) return a.transferRank - b.transferRank;
+      if (b.minSegMin !== a.minSegMin) return b.minSegMin - a.minSegMin;
+      if (b.bufferMin !== a.bufferMin) return b.bufferMin - a.bufferMin;
+      return b.favCount - a.favCount;
+    });
+
+    // Limit identical first seat to max 2 plans for genuine variety
+    const firstSeatCounts = new Map();
+    const selected = [];
+    for (const p of rawPlans) {
+      if (selected.length >= maxPlans) break;
+      const fKey = p.segments[0].key;
+      const cnt = firstSeatCounts.get(fKey) || 0;
+      if (cnt >= 2) continue;
+      firstSeatCounts.set(fKey, cnt + 1);
+      selected.push(p);
+    }
+
+    return {
+      fullMatchCount,
+      totalQueryMin,
+      plans: selected,
+    };
+  }
+
+  function formatPlanSummaryText(plan, day, queryStart, queryEnd) {
+    if (!plan || !Array.isArray(plan.segments)) return '';
+    const levelLabel = {
+      same_room: '同阅览室',
+      same_floor: '同楼层',
+      same_building: '同场馆',
+      cross_building: '跨场馆',
+    }[plan.transferLevel] || '';
+    const header = `${day} ${formatHHMM(queryStart)}-${formatHHMM(queryEnd)} 拼座方案（${
+      plan.isFullCoverage ? '全程无缝覆盖' : `覆盖 ${plan.coverageRate}%`
+    }，换座 ${plan.switches} 次${levelLabel ? ` · ${levelLabel}` : ''}）`;
+    const lines = [header];
+    plan.segments.forEach((seg, idx) => {
+      lines.push(
+        `段${idx + 1} ${formatHHMM(seg.startMin)}-${formatHHMM(seg.endMin)} (${formatDuration(
+          seg.durationMin
+        )}) ${seg.room.fullName} ${seg.seatNum}号`
+      );
+      if (seg.overlapWithNextMin > 0) {
+        lines.push(`  ⇄ ${formatHHMM(seg.endMin)} 换座（有 ${seg.overlapWithNextMin} 分钟重叠缓冲）`);
+      }
+    });
+    if (Array.isArray(plan.gaps) && plan.gaps.length > 0) {
+      lines.push(`空档：${plan.gaps.map((g) => `${formatHHMM(g.startMin)}-${formatHHMM(g.endMin)}`).join('、')}`);
+    }
+    return lines.join('\n');
+  }
+
   // Node 单元测试导出入口（不影响浏览器环境）
   if (typeof window === 'undefined') {
     globalThis.__YBU_SEAT_TEST_HOOKS__ = {
@@ -1314,6 +1662,8 @@
       deserializeScanCache,
       diffOccupiedSeatSets,
       compactCapturedApis,
+      planSeatSchedules,
+      formatPlanSummaryText,
       parseHHMM,
       formatHHMM,
       formatDuration,
@@ -1448,13 +1798,16 @@
       viewMode: 'cards',
       longAfter: '',
       longMinHours: 2,
+      planMaxSwitches: 2,
+      planMinSegMin: 60,
+      planScopeMode: 'prefer_same_room',
     };
     try {
       const raw = window.localStorage.getItem(UI_STATE_KEY);
       if (!raw) return fallback;
       const p = JSON.parse(raw);
       if (!p || typeof p !== 'object') return fallback;
-      const validTabs = new Set(['overview', 'map', 'seats', 'longest', 'tools']);
+      const validTabs = new Set(['overview', 'map', 'seats', 'plan', 'longest', 'tools']);
       const sameDay = p.savedDay === todayStr;
       return {
         tab: validTabs.has(p.tab) ? p.tab : fallback.tab,
@@ -1473,6 +1826,11 @@
         viewMode: p.viewMode === 'grid' ? 'grid' : 'cards',
         longAfter: p.longAfter === '__NOW__' || isValidHHMM(p.longAfter) ? p.longAfter : '',
         longMinHours: [1, 2, 3, 4, 6].includes(Number(p.longMinHours)) ? Number(p.longMinHours) : 2,
+        planMaxSwitches: [1, 2, 3].includes(Number(p.planMaxSwitches)) ? Number(p.planMaxSwitches) : 2,
+        planMinSegMin: [30, 60, 90, 120].includes(Number(p.planMinSegMin)) ? Number(p.planMinSegMin) : 60,
+        planScopeMode: ['same_room', 'prefer_same_room', 'any'].includes(p.planScopeMode)
+          ? p.planScopeMode
+          : 'prefer_same_room',
       };
     } catch (_err) {
       return fallback;
@@ -1501,6 +1859,9 @@
           viewMode: state.viewMode,
           longAfter: state.longAfter,
           longMinHours: state.longMinHours,
+          planMaxSwitches: state.planMaxSwitches,
+          planMinSegMin: state.planMinSegMin,
+          planScopeMode: state.planScopeMode,
         })
       );
     } catch (_err) {
@@ -1744,6 +2105,9 @@
     selectedSeatKey: '',
     longAfter: savedUi.longAfter,
     longMinHours: savedUi.longMinHours,
+    planMaxSwitches: savedUi.planMaxSwitches,
+    planMinSegMin: savedUi.planMinSegMin,
+    planScopeMode: savedUi.planScopeMode,
     rawRoomItems: initialCache ? initialCache.rawRoomItems : [],
     rooms: initialCache ? initialCache.rooms : [],
     roomsLoadedForKey: initialCache && initialCache.rooms.length > 0 ? `${initialDeptIdEnc}:${initialDay}` : '',
@@ -2620,6 +2984,57 @@
       border: 1px solid rgba(15, 23, 42, .18);
       border-radius: 4px;
     }
+
+    /* Seat Stitch Planner */
+    .plan-cards { display: flex; flex-direction: column; gap: 12px; }
+    .plan-card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 14px; box-shadow: var(--shadow);
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .plan-head {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; flex-wrap: wrap;
+    }
+    .plan-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .plan-tl-bar {
+      display: flex; width: 100%; height: 14px; border-radius: 6px;
+      overflow: hidden; gap: 1px; background: var(--surface-2);
+    }
+    .plan-tl-cell { flex: 1; height: 100%; }
+    .plan-seg-0 { background: #2563eb; color: #fff; }
+    .plan-seg-1 { background: #10b981; color: #fff; }
+    .plan-seg-2 { background: #8b5cf6; color: #fff; }
+    .plan-seg-3 { background: #f59e0b; color: #fff; }
+    .plan-seg-gap {
+      background: repeating-linear-gradient(135deg, #cbd5e1 0 4px, #e2e8f0 4px 8px);
+    }
+    .shell[data-theme="dark"] .plan-seg-gap {
+      background: repeating-linear-gradient(135deg, #334155 0 4px, #1e293b 4px 8px);
+    }
+    .plan-steps { display: flex; flex-direction: column; gap: 6px; }
+    .plan-step {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; flex-wrap: wrap;
+      padding: 8px 10px; border-radius: 10px;
+      background: var(--surface-2); border: 1px solid var(--border);
+    }
+    .plan-step-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .plan-step-tag {
+      font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px;
+      white-space: nowrap;
+    }
+    .plan-step-time { font-size: 13px; font-weight: 700; }
+    .plan-handoff {
+      font-size: 11px; color: var(--text-2); padding-left: 12px;
+      display: flex; align-items: center; gap: 6px;
+    }
+    .plan-gap-row {
+      font-size: 12px; font-weight: 600; color: #b45309;
+      background: var(--amber-soft); border: 1px dashed rgba(245, 158, 11, .5);
+      border-radius: 8px; padding: 6px 10px;
+    }
+    .shell[data-theme="dark"] .plan-gap-row { color: #fcd34d; }
   `;
 
   shadow.innerHTML = `
@@ -2650,6 +3065,7 @@
           <button class="tab active" data-tab="overview">总览热力</button>
           <button class="tab" data-tab="map">座位图选座</button>
           <button class="tab" data-tab="seats">空位明细</button>
+          <button class="tab" data-tab="plan">拼座规划</button>
           <button class="tab" data-tab="longest">最长空闲榜</button>
           <button class="tab" data-tab="tools">收藏与自检</button>
         </nav>
@@ -3210,6 +3626,7 @@
         });
 
     const matches = [];
+    const scannedRoomAvailsList = [];
     let scannedRooms = 0;
     let totalSeats = 0;
     const seatSearchKw = state.seatSearch.trim().replace(/^0+/, '');
@@ -3220,6 +3637,7 @@
       if (occ === null) continue;
       scannedRooms += 1;
       const avails = buildRoomAvailability(room, occ, null, getActiveDisabledSeats(room.id));
+      scannedRoomAvailsList.push(avails);
       totalSeats += avails.length;
       for (const item of avails) {
         const favKey = `${room.id}:${item.seatNum}`;
@@ -3268,10 +3686,35 @@
     };
 
     let contentHtml = '';
+    let autoPlans = [];
     if (scannedRooms === 0) {
       contentHtml = `<div class="empty">还没有扫描座位数据，请点下方按钮或顶部「扫描全馆」。<br/><br/><button class="btn btn-primary" id="seatsScanNowBtn">立即扫描</button></div>`;
     } else if (matches.length === 0) {
-      contentHtml = `<div class="empty">在 ${formatHHMM(startMin)}-${formatHHMM(endMin)} 内没有符合筛选条件的座位。</div>`;
+      if (statusMode === 'free' && !state.seatSearch.trim() && !state.favOnly) {
+        const planRes = planSeatSchedules(scannedRoomAvailsList, startMin, endMin, {
+          maxSwitches: state.planMaxSwitches,
+          minSegmentMin: state.planMinSegMin,
+          scopeMode: state.planScopeMode,
+          maxPlans: 3,
+          favorites: state.favorites,
+        });
+        autoPlans = planRes.plans;
+      }
+      if (autoPlans.length > 0) {
+        contentHtml = `
+          <div class="banner info">
+            <span>在 ${formatHHMM(startMin)}-${formatHHMM(endMin)} 内没有全程空座，已自动为您拼出 <strong>${autoPlans.length}</strong> 个换座方案</span>
+            <button class="btn btn-primary btn-sm" id="gotoPlanTabBtn">自定义拼座参数 →</button>
+          </div>
+          ${renderPlanCardsHtml(autoPlans, startMin, endMin)}
+        `;
+      } else {
+        contentHtml = `<div class="empty">在 ${formatHHMM(startMin)}-${formatHHMM(endMin)} 内没有符合筛选条件的座位。${
+          statusMode === 'free'
+            ? `<br/><br/><button class="btn btn-ghost btn-sm" id="gotoPlanTabBtn">前往拼座规划尝试放宽条件 →</button>`
+            : ''
+        }</div>`;
+      }
     } else if (state.viewMode === 'cards') {
       const shown = matches.slice(0, 80);
       contentHtml = `
@@ -3449,6 +3892,9 @@
     bindFavButtons(viewRoot);
     const scanBtn = viewRoot.querySelector('#seatsScanNowBtn');
     if (scanBtn) scanBtn.addEventListener('click', () => triggerScan(false));
+    const gotoPlanBtn = viewRoot.querySelector('#gotoPlanTabBtn');
+    if (gotoPlanBtn) gotoPlanBtn.addEventListener('click', () => switchTab('plan'));
+    if (autoPlans.length > 0) bindPlanCopyButtons(autoPlans, startMin, endMin);
     $('#sRoom').addEventListener('change', (e) => {
       state.roomFilterId = e.target.value;
       saveUiState();
@@ -3498,6 +3944,358 @@
       });
     });
     restoreInputFocus(savedFocus);
+  }
+
+  function renderPlanTimelineHtml(plan, queryStart, queryEnd) {
+    const step = 30;
+    const cells = [];
+    for (let s = queryStart; s < queryEnd; s += step) {
+      const e = Math.min(s + step, queryEnd);
+      const segIdx = plan.segments.findIndex((seg) => seg.startMin <= s && seg.endMin >= e);
+      if (segIdx >= 0) {
+        const seg = plan.segments[segIdx];
+        const cls = `plan-seg-${segIdx % 4}`;
+        cells.push(
+          `<div class="plan-tl-cell ${cls}" title="${escapeHtml(
+            `${formatHHMM(s)}-${formatHHMM(e)} · 段${segIdx + 1} ${seg.room.fullName} ${seg.seatNum}号`
+          )}"></div>`
+        );
+      } else {
+        cells.push(`<div class="plan-tl-cell plan-seg-gap" title="${formatHHMM(s)}-${formatHHMM(e)} 暂无可约空座"></div>`);
+      }
+    }
+    const ticks = [];
+    const spanHours = (queryEnd - queryStart) / 60;
+    const tickStepMin = spanHours <= 6 ? 60 : 120;
+    for (let t = queryStart; t <= queryEnd; t += tickStepMin) {
+      ticks.push(`<span>${formatHHMM(t)}</span>`);
+    }
+    if (ticks.length > 0 && ticks[ticks.length - 1] !== `<span>${formatHHMM(queryEnd)}</span>`) {
+      if ((queryEnd - queryStart) % tickStepMin !== 0) {
+        ticks.push(`<span>${formatHHMM(queryEnd)}</span>`);
+      }
+    }
+    return `
+      <div>
+        <div class="plan-tl-bar">${cells.join('')}</div>
+        <div class="tl-ticks">${ticks.join('')}</div>
+      </div>
+    `;
+  }
+
+  function renderPlanCardsHtml(plans, queryStart, queryEnd) {
+    const levelMeta = {
+      same_room: { text: '同阅览室', cls: 'free' },
+      same_floor: { text: '同楼层', cls: 'accent' },
+      same_building: { text: '同场馆', cls: '' },
+      cross_building: { text: '跨场馆', cls: 'amber' },
+    };
+    return `
+      <div class="plan-cards">
+        ${plans
+          .map((plan, pIdx) => {
+            const lm = levelMeta[plan.transferLevel] || { text: '', cls: '' };
+            const covBadge = plan.isFullCoverage
+              ? `<span class="badge free">全程无缝覆盖</span>`
+              : `<span class="badge amber">覆盖 ${plan.coverageRate}%（有空档）</span>`;
+            const steps = [];
+            let cursor = queryStart;
+            plan.segments.forEach((seg, sIdx) => {
+              if (seg.startMin > cursor) {
+                steps.push(
+                  `<div class="plan-gap-row">⚠ ${formatHHMM(cursor)}-${formatHHMM(seg.startMin)}（${formatDuration(
+                    seg.startMin - cursor
+                  )}）暂无可约空座</div>`
+                );
+              }
+              const favKey = `${seg.room.id}:${seg.seatNum}`;
+              const isFav = state.favorites.has(favKey);
+              const ivHint = seg.freeInterval ? `（该座空闲 ${formatRange(seg.freeInterval)}）` : '';
+              steps.push(`
+                <div class="plan-step">
+                  <div class="plan-step-left">
+                    <span class="plan-step-tag plan-seg-${sIdx % 4}">段 ${sIdx + 1}</span>
+                    <span class="plan-step-time">${formatHHMM(seg.startMin)}-${formatHHMM(seg.endMin)}</span>
+                    <span class="meta">(${formatDuration(seg.durationMin)})</span>
+                    <strong>${escapeHtml(seg.room.fullName)}</strong>
+                    <span class="seat-num">${isFav ? '★ ' : ''}${escapeHtml(seg.seatNum)}号</span>
+                    <span class="meta">${escapeHtml(ivHint)}</span>
+                  </div>
+                  <a class="btn btn-primary btn-sm" href="${escapeHtml(seg.room.selectUrl(state.day))}" target="_blank" rel="noopener">去选座 →</a>
+                </div>
+              `);
+              if (sIdx < plan.segments.length - 1 && seg.endMin === plan.segments[sIdx + 1].startMin) {
+                const bufTxt =
+                  seg.overlapWithNextMin > 0
+                    ? `有 ${seg.overlapWithNextMin} 分钟重叠缓冲，可从容换座`
+                    : '紧邻衔接，请提前收拾';
+                steps.push(`<div class="plan-handoff">⇄ ${formatHHMM(seg.endMin)} 换座 · ${bufTxt}</div>`);
+              }
+              cursor = seg.endMin;
+            });
+            if (cursor < queryEnd) {
+              steps.push(
+                `<div class="plan-gap-row">⚠ ${formatHHMM(cursor)}-${formatHHMM(queryEnd)}（${formatDuration(
+                  queryEnd - cursor
+                )}）暂无可约空座</div>`
+              );
+            }
+            return `
+              <div class="plan-card">
+                <div class="plan-head">
+                  <div class="plan-badges">
+                    <span class="badge accent">#${pIdx + 1}</span>
+                    ${covBadge}
+                    <span class="badge">换座 ${plan.switches} 次</span>
+                    ${lm.text ? `<span class="badge ${lm.cls}">${lm.text}</span>` : ''}
+                  </div>
+                  <button class="btn btn-ghost btn-sm" data-copy-plan="${pIdx}">复制行程</button>
+                </div>
+                ${renderPlanTimelineHtml(plan, queryStart, queryEnd)}
+                <div class="plan-steps">${steps.join('')}</div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    `;
+  }
+
+  function bindPlanCopyButtons(plans, queryStart, queryEnd) {
+    viewRoot.querySelectorAll('[data-copy-plan]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-copy-plan'));
+        const plan = plans[idx];
+        if (!plan) return;
+        copyText(formatPlanSummaryText(plan, state.day, queryStart, queryEnd), btn, '复制行程');
+      });
+    });
+  }
+
+  function renderPlanView() {
+    const allRooms = getActiveRooms();
+    const { startMin, endMin } = getValidatedQueryRange();
+    const buildings = Array.from(new Set(allRooms.map((r) => r.building).filter(Boolean)));
+    const floors = Array.from(new Set(allRooms.map((r) => r.floor).filter(Boolean)));
+    const rooms = state.roomFilterId
+      ? filterRooms(allRooms, { roomId: state.roomFilterId })
+      : filterRooms(allRooms, {
+          building: state.building,
+          floor: state.floor,
+          keyword: state.keyword,
+        });
+
+    const roomAvailsList = [];
+    let scannedRooms = 0;
+    for (const room of rooms) {
+      const occ = getActiveOccupancyMap(room.id);
+      if (occ === null) continue;
+      scannedRooms += 1;
+      roomAvailsList.push(buildRoomAvailability(room, occ, null, getActiveDisabledSeats(room.id)));
+    }
+
+    const presets = [
+      { id: 'am', label: '上午 08:30-12:00', from: '08:30', to: '12:00' },
+      { id: 'pm', label: '下午 14:00-18:00', from: '14:00', to: '18:00' },
+      { id: 'ev', label: '晚上 18:30-22:30', from: '18:30', to: '22:30' },
+      { id: 'next3', label: '接下来 3h', from: '__NEXT3__', to: '__NEXT3__' },
+    ];
+
+    let bodyHtml = '';
+    let result = { fullMatchCount: 0, totalQueryMin: endMin - startMin, plans: [] };
+    if (scannedRooms === 0) {
+      bodyHtml = `<div class="empty">还没有扫描座位数据，请点下方按钮或顶部「扫描全馆」后再自动规划。<br/><br/><button class="btn btn-primary" id="planScanNowBtn">立即扫描全馆</button></div>`;
+    } else {
+      result = planSeatSchedules(roomAvailsList, startMin, endMin, {
+        maxSwitches: state.planMaxSwitches,
+        minSegmentMin: state.planMinSegMin,
+        scopeMode: state.planScopeMode,
+        maxPlans: 5,
+        favorites: state.favorites,
+      });
+
+      const fullBanner =
+        result.fullMatchCount > 0
+          ? `<div class="banner info">
+              <span>当前筛选范围内已有 <strong>${result.fullMatchCount}</strong> 个全程空座，无需换座（下方仍列出分段拼座备选）</span>
+              <button class="btn btn-primary btn-sm" id="planGotoFullBtn">去看全程空座 →</button>
+            </div>`
+          : '';
+
+      if (result.plans.length === 0) {
+        bodyHtml = `${fullBanner}<div class="empty">当前参数下没有可拼接的座位方案。可尝试放宽「单段至少」为 30 分钟、提高「最多换座」次数，或将「换座范围」改为「全馆自由混拼」。</div>`;
+      } else {
+        bodyHtml = `
+          ${fullBanner}
+          <div class="banner info">
+            <span>已基于 <strong>${scannedRooms}</strong> 个已扫描阅览室生成 <strong>${result.plans.length}</strong> 个最优拼座方案（自动排除不可预约座）</span>
+            <span class="meta">时段 ${formatHHMM(startMin)}-${formatHHMM(endMin)}（${formatDuration(result.totalQueryMin)}）</span>
+          </div>
+          ${renderPlanCardsHtml(result.plans, startMin, endMin)}
+        `;
+      }
+    }
+
+    viewRoot.innerHTML = `
+      ${noticesHtml()}
+      <section class="panel">
+        <div class="panel-title">
+          <span>自动拼座规划</span>
+          <span class="meta">无全程空座时，按时间自动拼出最少换座方案</span>
+        </div>
+        <div class="query-grid">
+          <div class="field">
+            <label>开始时间</label>
+            <select id="pFrom">${buildTimeOptionsHtml('08:00', '22:00', state.queryFrom)}</select>
+          </div>
+          <div class="field">
+            <label>结束时间</label>
+            <select id="pTo">${buildTimeOptionsHtml('08:30', '22:30', state.queryTo)}</select>
+          </div>
+          <div class="field">
+            <label>阅览室</label>
+            <select id="pRoom">
+              <option value="">全部阅览室</option>
+              ${allRooms
+                .map(
+                  (r) =>
+                    `<option value="${r.id}"${String(r.id) === String(state.roomFilterId) ? ' selected' : ''}>${escapeHtml(r.fullName)}</option>`
+                )
+                .join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label>场馆</label>
+            <select id="pBuilding">
+              <option value="">全部场馆</option>
+              ${buildings
+                .map(
+                  (b) =>
+                    `<option value="${escapeHtml(b)}"${b === state.building ? ' selected' : ''}>${escapeHtml(b)}</option>`
+                )
+                .join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label>楼层</label>
+            <select id="pFloor">
+              <option value="">全部楼层</option>
+              ${floors
+                .map(
+                  (f) =>
+                    `<option value="${escapeHtml(f)}"${f === state.floor ? ' selected' : ''}>${escapeHtml(f)}</option>`
+                )
+                .join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label>最多换座</label>
+            <select id="pMaxSwitch">
+              ${[1, 2, 3]
+                .map((n) => `<option value="${n}"${state.planMaxSwitches === n ? ' selected' : ''}>最多 ${n} 次</option>`)
+                .join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label>单段至少</label>
+            <select id="pMinSeg">
+              <option value="30"${state.planMinSegMin === 30 ? ' selected' : ''}>30 分钟</option>
+              <option value="60"${state.planMinSegMin === 60 ? ' selected' : ''}>1 小时</option>
+              <option value="90"${state.planMinSegMin === 90 ? ' selected' : ''}>1.5 小时</option>
+              <option value="120"${state.planMinSegMin === 120 ? ' selected' : ''}>2 小时</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>换座范围</label>
+            <select id="pScope">
+              <option value="prefer_same_room"${state.planScopeMode === 'prefer_same_room' ? ' selected' : ''}>优先同阅览室（可跨区）</option>
+              <option value="same_room"${state.planScopeMode === 'same_room' ? ' selected' : ''}>仅限同阅览室</option>
+              <option value="any"${state.planScopeMode === 'any' ? ' selected' : ''}>全馆自由混拼</option>
+            </select>
+          </div>
+        </div>
+        <div class="preset-row">
+          <span class="meta">快捷时段：</span>
+          ${presets
+            .map((p) => {
+              const active = state.queryFrom === p.from && state.queryTo === p.to ? ' active' : '';
+              return `<button class="chip-btn${active}" data-plan-preset-from="${p.from}" data-plan-preset-to="${p.to}">${p.label}</button>`;
+            })
+            .join('')}
+        </div>
+      </section>
+      ${bodyHtml}
+    `;
+
+    bindCommonNotices();
+    if (result.plans.length > 0) bindPlanCopyButtons(result.plans, startMin, endMin);
+    const scanBtn = viewRoot.querySelector('#planScanNowBtn');
+    if (scanBtn) scanBtn.addEventListener('click', () => triggerScan(false));
+    const gotoFullBtn = viewRoot.querySelector('#planGotoFullBtn');
+    if (gotoFullBtn) {
+      gotoFullBtn.addEventListener('click', () => {
+        state.seatStatusFilter = 'free';
+        saveUiState();
+        switchTab('seats');
+      });
+    }
+    $('#pFrom').addEventListener('change', (e) => {
+      state.queryFrom = e.target.value;
+      saveUiState();
+      renderPlanView();
+    });
+    $('#pTo').addEventListener('change', (e) => {
+      state.queryTo = e.target.value;
+      saveUiState();
+      renderPlanView();
+    });
+    $('#pRoom').addEventListener('change', (e) => {
+      state.roomFilterId = e.target.value;
+      saveUiState();
+      renderPlanView();
+    });
+    $('#pBuilding').addEventListener('change', (e) => {
+      state.building = e.target.value;
+      saveUiState();
+      renderPlanView();
+    });
+    $('#pFloor').addEventListener('change', (e) => {
+      state.floor = e.target.value;
+      saveUiState();
+      renderPlanView();
+    });
+    $('#pMaxSwitch').addEventListener('change', (e) => {
+      state.planMaxSwitches = Number(e.target.value);
+      saveUiState();
+      renderPlanView();
+    });
+    $('#pMinSeg').addEventListener('change', (e) => {
+      state.planMinSegMin = Number(e.target.value);
+      saveUiState();
+      renderPlanView();
+    });
+    $('#pScope').addEventListener('change', (e) => {
+      state.planScopeMode = e.target.value;
+      saveUiState();
+      renderPlanView();
+    });
+    viewRoot.querySelectorAll('[data-plan-preset-from]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const pf = btn.getAttribute('data-plan-preset-from');
+        const pt = btn.getAttribute('data-plan-preset-to');
+        if (pf === '__NEXT3__') {
+          const s = roundUpNowToHalfHour();
+          const e = Math.min(s + 180, parseHHMM('22:30'));
+          state.queryFrom = formatHHMM(s);
+          state.queryTo = formatHHMM(Math.max(e, s + 30));
+        } else {
+          state.queryFrom = pf;
+          state.queryTo = pt;
+        }
+        saveUiState();
+        renderPlanView();
+      });
+    });
   }
 
   function renderLongestView() {
@@ -4567,6 +5365,7 @@
     if (state.tab === 'overview') renderOverview();
     else if (state.tab === 'map') renderMapView(false);
     else if (state.tab === 'seats') renderSeatsView();
+    else if (state.tab === 'plan') renderPlanView();
     else if (state.tab === 'longest') renderLongestView();
     else renderToolsView();
   }
@@ -4694,6 +5493,9 @@
       state.viewMode = synced.viewMode;
       state.longAfter = synced.longAfter;
       state.longMinHours = synced.longMinHours;
+      state.planMaxSwitches = synced.planMaxSwitches;
+      state.planMinSegMin = synced.planMinSegMin;
+      state.planScopeMode = synced.planScopeMode;
       if (state.open) renderCurrentView();
     } else if (e.key === FAVORITES_KEY) {
       state.favorites = loadFavorites();

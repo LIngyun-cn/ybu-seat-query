@@ -541,4 +541,123 @@ assert.equal(compacted[0].sample.omittedForBrevity, true);
 assert.equal(compacted[1].contains217, true);
 assert.deepEqual(toHostArray(compacted[1].sample.data.disableSeatNums), ['217', '218']);
 
+// 17. 自动拼座规划 planSeatSchedules & formatPlanSummaryText
+const mkRoom = (id, building, floor, name, cap = 5) =>
+  H.parseRoomItem(
+    {
+      id,
+      firstLevelName: building,
+      secondLevelName: floor,
+      thirdLevelName: name,
+      capacity: cap,
+      startSeatNum: 1,
+      reserveBeforeTime: '07:45',
+      status: 0,
+      seatSpecialTime: { monStartTime: '08:00', monEndTime: '22:30', monPauseTimes: [] },
+    },
+    '2026-12-28',
+    '98df8bfefd90a91e'
+  );
+const mkSeat = (room, seatNum, freeRanges, disabled = false) => ({
+  room,
+  seatNum,
+  busy: [],
+  free: freeRanges.map(([a, b]) => ({ startMin: H.parseHHMM(a), endMin: H.parseHHMM(b) })),
+  longestFree: null,
+  longestFreeAfter: null,
+  disabled,
+});
+
+// Case A: 同阅览室两座无缝拼座，忽略 disabled 座位，平衡拆分并留 30 分钟重叠缓冲
+const roomA = mkRoom(4906, '科技图书馆', '2F', '智慧学习空间');
+const roomB = mkRoom(4908, '科技图书馆', '3F', '研习学习区');
+const resA = H.planSeatSchedules(
+  [
+    [
+      mkSeat(roomA, '001', [['14:00', '18:30']]),
+      mkSeat(roomA, '002', [['17:30', '22:00']]),
+      mkSeat(roomA, '217', [['14:00', '22:00']], true), // 不可预约座必须被忽略
+    ],
+  ],
+  H.parseHHMM('14:00'),
+  H.parseHHMM('22:00'),
+  { maxSwitches: 2, minSegmentMin: 60, scopeMode: 'prefer_same_room', maxPlans: 5 }
+);
+assert.equal(resA.fullMatchCount, 0);
+assert.ok(resA.plans.length >= 1);
+const bestA = resA.plans[0];
+assert.equal(bestA.isFullCoverage, true);
+assert.equal(bestA.switches, 1);
+assert.equal(bestA.transferLevel, 'same_room');
+assert.equal(bestA.segments[0].seatNum, '001');
+assert.equal(bestA.segments[1].seatNum, '002');
+assert.equal(bestA.segments[0].endMin, H.parseHHMM('18:00'));
+assert.ok(bestA.segments[0].overlapWithNextMin >= 30);
+
+// Case B & C: 优先同阅览室；同阅览室无解时可跨区拼接
+const resCross = H.planSeatSchedules(
+  [
+    [mkSeat(roomA, '001', [['14:00', '18:00']])],
+    [mkSeat(roomB, '010', [['18:00', '22:00']])],
+  ],
+  H.parseHHMM('14:00'),
+  H.parseHHMM('22:00'),
+  { maxSwitches: 2, minSegmentMin: 60, scopeMode: 'prefer_same_room', maxPlans: 5 }
+);
+assert.equal(resCross.plans[0].isFullCoverage, true);
+assert.equal(resCross.plans[0].transferLevel, 'same_building');
+assert.equal(resCross.plans[0].switches, 1);
+
+const resSameOnly = H.planSeatSchedules(
+  [
+    [mkSeat(roomA, '001', [['14:00', '18:00']])],
+    [mkSeat(roomB, '010', [['18:00', '22:00']])],
+  ],
+  H.parseHHMM('14:00'),
+  H.parseHHMM('22:00'),
+  { maxSwitches: 2, minSegmentMin: 60, scopeMode: 'same_room', maxPlans: 5 }
+);
+assert.equal(resSameOnly.plans[0].isFullCoverage, false);
+
+// Case D: minSegmentMin 阻止过短片段
+const resMinSeg = H.planSeatSchedules(
+  [
+    [
+      mkSeat(roomA, '001', [['14:00', '14:30']]),
+      mkSeat(roomA, '002', [['14:30', '22:00']]),
+    ],
+  ],
+  H.parseHHMM('14:00'),
+  H.parseHHMM('22:00'),
+  { maxSwitches: 2, minSegmentMin: 120, scopeMode: 'same_room', maxPlans: 5 }
+);
+assert.equal(resMinSeg.plans[0].isFullCoverage, false);
+assert.equal(resMinSeg.plans[0].segments.length, 1);
+assert.equal(resMinSeg.plans[0].segments[0].seatNum, '002');
+
+// Case E: 全馆都有空档（17:00-18:00 全满）返回最大覆盖 + 明确 gaps
+const resGap = H.planSeatSchedules(
+  [
+    [
+      mkSeat(roomA, '001', [['14:00', '17:00']]),
+      mkSeat(roomA, '002', [['18:00', '22:00']]),
+    ],
+  ],
+  H.parseHHMM('14:00'),
+  H.parseHHMM('22:00'),
+  { maxSwitches: 2, minSegmentMin: 60, scopeMode: 'prefer_same_room', maxPlans: 5 }
+);
+assert.equal(resGap.plans[0].isFullCoverage, false);
+assert.equal(resGap.plans[0].coveredMin, 420);
+assert.equal(resGap.plans[0].gaps.length, 1);
+assert.equal(H.formatRange(resGap.plans[0].gaps[0]), '17:00-18:00');
+
+// Case F: formatPlanSummaryText 行程复制文本
+const summaryText = H.formatPlanSummaryText(bestA, '2026-12-28', H.parseHHMM('14:00'), H.parseHHMM('22:00'));
+assert.ok(summaryText.includes('2026-12-28'));
+assert.ok(summaryText.includes('14:00-22:00'));
+assert.ok(summaryText.includes('智慧学习空间'));
+assert.ok(summaryText.includes('001号'));
+assert.ok(summaryText.includes('002号'));
+
 console.log('ALL_USERSCRIPT_TESTS_OK');
